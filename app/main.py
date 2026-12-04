@@ -23,6 +23,7 @@ from app.services.checkout import (
 )
 from app.services.expiry import HoldExpiryService
 from app.services.reservations import ReservationService
+from app.services.sharding import HotSkuSharding
 from app.workers.runner import WorkerPool
 
 
@@ -78,6 +79,11 @@ def create_app(
             app.state.checkout_saga = saga
             app.state.saga_recovery = SagaRecoveryService(uow, saga, saga_settings)
             app.state.hold_expiry = HoldExpiryService()
+            app.state.sharding = HotSkuSharding(
+                uow,
+                auto_shards=resolved.hot_sku_shards,
+                holds_per_second=resolved.hot_sku_holds_per_second,
+            )
 
             workers = WorkerPool()
             stack.push_async_callback(workers.stop)
@@ -87,6 +93,7 @@ def create_app(
                     "hold-expiry", lambda: app.state.hold_expiry.expire_due(uow()), interval
                 )
                 workers.start("saga-recovery", app.state.saga_recovery.resume_due, interval)
+                workers.start("hot-sku-sharding", app.state.sharding.tick, interval)
             yield
 
     app = FastAPI(title="Omnichannel Inventory Engine", version="0.1.0", lifespan=lifespan)
