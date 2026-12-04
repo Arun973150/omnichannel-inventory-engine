@@ -13,6 +13,7 @@ import asyncio
 import json
 import random
 import statistics
+import sys
 import time
 import uuid
 from collections import Counter
@@ -120,6 +121,10 @@ async def main(args: argparse.Namespace) -> dict:
             again = await send(client, Call(original.key, original.path, original.payload))
             if (again.status, again.content) != (original.status, original.content):
                 replay_mismatch += 1
+                print(
+                    f"replay differs for {original.key}: {original.status} -> {again.status}",
+                    file=sys.stderr,
+                )
 
     report: dict = {
         "elapsed_s": round(elapsed, 1),
