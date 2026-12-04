@@ -17,7 +17,6 @@ from sqlalchemy import (
     insert,
     literal,
     null,
-    or_,
     select,
     update,
 )
@@ -68,9 +67,13 @@ _SHARDS = (
     .subquery("shards")
 )
 _ON_SHARDS = (_SHARDS.c.sku == Stock.sku) & (_SHARDS.c.node_id == Stock.node_id)
+_OF_THIS_ROW = (StockShard.sku == Stock.sku) & (StockShard.node_id == Stock.node_id)
 # What the (sku, node) can still sell in total: the row plus all of its shards.
-TOTAL_SELLABLE: ColumnElement[int] = SELLABLE + func.coalesce(_SHARDS.c.free, 0)
-IS_SHARDED: ColumnElement[bool] = _SHARDS.c.n.is_not(None)
+# Correlated (a primary key lookup per row), so it can sit in a join condition.
+TOTAL_SELLABLE: ColumnElement[int] = SELLABLE + (
+    select(func.coalesce(func.sum(SHARD_FREE), 0)).where(_OF_THIS_ROW).scalar_subquery()
+)
+IS_SHARDED: ColumnElement[bool] = exists().where(_OF_THIS_ROW)
 
 
 class StockInvariantError(RuntimeError):
@@ -122,10 +125,10 @@ class StockRepository:
         rows = await self._session.execute(
             select(Sku.sku, Stock.node_id, TOTAL_SELLABLE, Node.lat, Node.lon, IS_SHARDED)
             .select_from(Sku)
-            .outerjoin(Stock, Stock.sku == Sku.sku)
-            .outerjoin(_SHARDS, _ON_SHARDS)
+            # In the join, not the WHERE: a sold-out SKU must still come back as known.
+            .outerjoin(Stock, (Stock.sku == Sku.sku) & (TOTAL_SELLABLE > 0))
             .outerjoin(Node, Node.id == Stock.node_id)
-            .where(Sku.sku.in_(skus), or_(Stock.sku.is_(None), TOTAL_SELLABLE > 0))
+            .where(Sku.sku.in_(skus))
         )
         known: set[str] = set()
         stock = []
@@ -139,7 +142,6 @@ class StockRepository:
         rows = await self._session.execute(
             select(Stock.sku, Stock.node_id, TOTAL_SELLABLE, Node.lat, Node.lon, IS_SHARDED)
             .join(Node, Node.id == Stock.node_id)
-            .outerjoin(_SHARDS, _ON_SHARDS)
             .where(Stock.sku.in_(skus), TOTAL_SELLABLE > 0)
         )
         return [SellableStock(*row) for row in rows]
@@ -153,7 +155,7 @@ class StockRepository:
                 Stock.safety_stock,
                 (Stock.reserved + func.coalesce(_SHARDS.c.reserved, 0)).label("reserved"),
                 (Stock.sold + func.coalesce(_SHARDS.c.sold, 0)).label("sold"),
-                TOTAL_SELLABLE.label("sellable"),
+                (SELLABLE + func.coalesce(_SHARDS.c.free, 0)).label("sellable"),
                 func.coalesce(_SHARDS.c.n, 0).label("shards"),
             )
             .outerjoin(_SHARDS, _ON_SHARDS)
@@ -354,9 +356,11 @@ class StockRepository:
         The ledger row exists exactly when the update matched, and it costs one
         round trip instead of two.
         """
-        table = change.table
-        shard = table.c.shard if table is StockShard.__table__ else cast(null(), SmallInteger)
-        moved = change.returning(table.c.sku, table.c.node_id, shard.label("shard")).cte("moved")
+        on_shard = change.entity_description["entity"] is StockShard
+        shard = StockShard.shard if on_shard else cast(null(), SmallInteger)
+        moved = change.returning(
+            change.table.c.sku, change.table.c.node_id, shard.label("shard")
+        ).cte("moved")
         record = (
             insert(StockLedger)
             .add_cte(moved)
