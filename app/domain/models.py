@@ -40,6 +40,7 @@ class Plan:
     assignments: tuple[Assignment, ...]
     node_ids: tuple[str, ...]
     total_distance_km: float
+    distances_km: Mapping[str, float] = field(default_factory=dict)
     explanation: Mapping[str, Any] = field(default_factory=dict, compare=False)
 
     @property
