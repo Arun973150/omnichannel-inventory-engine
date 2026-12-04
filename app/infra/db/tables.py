@@ -250,7 +250,7 @@ class IdempotencyRecord(Base):
     response_code: Mapped[int | None]
     # Stored as text, not JSONB: JSONB reorders keys, and replays must be byte-identical.
     response_body: Mapped[str | None] = mapped_column(Text)
-    order_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("orders.id"))
+    order_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("orders.id"), index=True)
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()

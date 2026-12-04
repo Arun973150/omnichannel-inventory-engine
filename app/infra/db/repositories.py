@@ -1,7 +1,7 @@
 import uuid
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import ColumnElement, func, insert, select, update
@@ -9,13 +9,18 @@ from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.domain.enums import IdempotencyStatus, LedgerReason, ReservationStatus
+from app.domain.enums import IdempotencyStatus, LedgerReason, OrderStatus, ReservationStatus
 from app.domain.models import Assignment
+from app.domain.order_status import ACTIVE, check_transition
 from app.infra.db.tables import (
     IdempotencyRecord,
     Node,
+    Order,
+    OrderEvent,
     Reservation,
     ReservationLine,
+    Shipment,
+    ShipmentLine,
     Sku,
     Stock,
     StockLedger,
@@ -53,6 +58,18 @@ class StockRepository:
     async def known_skus(self, skus: Collection[str]) -> set[str]:
         rows = await self._session.scalars(select(Sku.sku).where(Sku.sku.in_(skus)))
         return set(rows)
+
+    async def prices(self, skus: Collection[str]) -> dict[str, int]:
+        rows = await self._session.execute(
+            select(Sku.sku, Sku.price_minor).where(Sku.sku.in_(skus))
+        )
+        return {sku: price for sku, price in rows}
+
+    async def node_locations(self, node_ids: Collection[str]) -> dict[str, tuple[float, float]]:
+        rows = await self._session.execute(
+            select(Node.id, Node.lat, Node.lon).where(Node.id.in_(node_ids))
+        )
+        return {node_id: (lat, lon) for node_id, lat, lon in rows}
 
     async def sellable(self, skus: Collection[str]) -> list[SellableStock]:
         rows = await self._session.execute(
@@ -170,7 +187,27 @@ class ReservationRepository:
             select(Reservation)
             .where(Reservation.id == reservation_id)
             .options(selectinload(Reservation.lines))
+            .execution_options(populate_existing=True)
         )
+
+    async def start_checkout(self, reservation_id: uuid.UUID) -> Reservation | None:
+        """HELD and unexpired -> CHECKING_OUT in one statement.
+
+        From then on the expiry sweeper ignores it, so a slow or unknown payment
+        never loses its stock. If the sweeper holds the row lock, this waits and
+        then sees EXPIRED: exactly one of the two wins.
+        """
+        started = await self._session.scalar(
+            update(Reservation)
+            .where(
+                Reservation.id == reservation_id,
+                Reservation.status == ReservationStatus.HELD,
+                Reservation.expires_at > func.now(),
+            )
+            .values(status=ReservationStatus.CHECKING_OUT)
+            .returning(Reservation.id)
+        )
+        return None if started is None else await self.get(reservation_id)
 
     async def lock_expired(self, limit: int) -> list[Reservation]:
         """Lock HELD reservations past their expiry (by database time).
@@ -225,6 +262,31 @@ class IdempotencyRepository:
             .execution_options(populate_existing=True)
         )
 
+    async def get(self, endpoint: str, key: str) -> IdempotencyRecord | None:
+        return await self._session.scalar(
+            select(IdempotencyRecord)
+            .where(IdempotencyRecord.endpoint == endpoint, IdempotencyRecord.key == key)
+            .execution_options(populate_existing=True)
+        )
+
+    async def attach_order(self, endpoint: str, key: str, order_id: uuid.UUID) -> None:
+        await self._session.execute(
+            update(IdempotencyRecord)
+            .where(IdempotencyRecord.endpoint == endpoint, IdempotencyRecord.key == key)
+            .values(order_id=order_id)
+        )
+
+    async def answer_for_order(self, order_id: uuid.UUID, *, status_code: int, body: str) -> None:
+        """Store the first answer for this order; later states never overwrite it."""
+        await self._session.execute(
+            update(IdempotencyRecord)
+            .where(
+                IdempotencyRecord.order_id == order_id,
+                IdempotencyRecord.status == IdempotencyStatus.IN_PROGRESS,
+            )
+            .values(status=IdempotencyStatus.DONE, response_code=status_code, response_body=body)
+        )
+
     async def complete(
         self,
         endpoint: str,
@@ -244,3 +306,139 @@ class IdempotencyRepository:
                 order_id=order_id,
             )
         )
+
+
+@dataclass(frozen=True, slots=True)
+class ShipmentRow:
+    node_id: str
+    distance_km: float
+    lines: Mapping[str, int]
+
+
+class OrderRepository:
+    """Orders double as persisted sagas. Every status change is a guarded transition."""
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def create(
+        self,
+        order_id: uuid.UUID,
+        *,
+        reservation_id: uuid.UUID,
+        amount_minor: int,
+        owner: str,
+        lease: timedelta,
+    ) -> None:
+        self._session.add(
+            Order(
+                id=order_id,
+                reservation_id=reservation_id,
+                status=OrderStatus.PAYMENT_PENDING,
+                amount_minor=amount_minor,
+                lease_owner=owner,
+                lease_until=func.now() + lease,
+                attempts=1,
+            )
+        )
+        await self._session.flush()
+        self._session.add(OrderEvent(order_id=order_id, to_status=OrderStatus.PAYMENT_PENDING))
+        await self._session.flush()
+
+    async def get(self, order_id: uuid.UUID) -> Order | None:
+        return await self._session.scalar(
+            select(Order).where(Order.id == order_id).execution_options(populate_existing=True)
+        )
+
+    async def lock(self, order_id: uuid.UUID) -> Order | None:
+        """Row-lock the order for the rest of the transaction."""
+        return await self._session.scalar(
+            select(Order)
+            .where(Order.id == order_id)
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )
+
+    async def transition(
+        self, order: Order, target: OrderStatus, detail: dict[str, Any] | None = None
+    ) -> None:
+        """Move a locked order to `target`, recording the event. Illegal moves raise."""
+        check_transition(order.status, target)
+        await self._session.execute(
+            update(Order)
+            .where(Order.id == order.id, Order.status == order.status)
+            .values(status=target, updated_at=func.now())
+        )
+        self._session.add(
+            OrderEvent(order_id=order.id, from_status=order.status, to_status=target, detail=detail)
+        )
+        await self._session.flush()
+        order.status = target
+
+    async def claim_lease(self, order_id: uuid.UUID, owner: str, lease: timedelta) -> bool:
+        """Take (or renew) ownership of an unfinished saga if no one else holds it."""
+        claimed = await self._session.scalar(
+            update(Order)
+            .where(
+                Order.id == order_id,
+                Order.status.in_(ACTIVE),
+                (Order.lease_owner == owner)
+                | Order.lease_until.is_(None)
+                | (Order.lease_until < func.now()),
+            )
+            .values(lease_owner=owner, lease_until=func.now() + lease, attempts=Order.attempts + 1)
+            .returning(Order.id)
+        )
+        return claimed is not None
+
+    async def park(self, order_id: uuid.UUID, delay: timedelta) -> None:
+        """Give up ownership; any replica may resume the saga after `delay`."""
+        await self._session.execute(
+            update(Order)
+            .where(Order.id == order_id)
+            .values(lease_owner=None, lease_until=func.now() + delay)
+        )
+
+    async def lock_due(self, limit: int) -> list[uuid.UUID]:
+        """Unfinished sagas whose lease ran out: crashed owners or parked retries."""
+        rows = await self._session.scalars(
+            select(Order.id)
+            .where(
+                Order.status.in_(ACTIVE),
+                Order.lease_until.is_(None) | (Order.lease_until < func.now()),
+            )
+            .order_by(Order.lease_until)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
+        return list(rows)
+
+    async def age_seconds(self, order: Order) -> float:
+        age = await self._session.scalar(
+            select(func.now() - Order.created_at).where(Order.id == order.id)
+        )
+        return age.total_seconds() if age is not None else 0.0
+
+    async def add_shipment(
+        self, order_id: uuid.UUID, node_id: str, distance_km: float, lines: Mapping[str, int]
+    ) -> None:
+        shipment = Shipment(order_id=order_id, node_id=node_id, distance_km=distance_km)
+        self._session.add(shipment)
+        await self._session.flush()
+        self._session.add_all(
+            ShipmentLine(shipment_id=shipment.id, sku=sku, qty=qty) for sku, qty in lines.items()
+        )
+        await self._session.flush()
+
+    async def shipments(self, order_id: uuid.UUID) -> list[ShipmentRow]:
+        rows = await self._session.execute(
+            select(Shipment.node_id, Shipment.distance_km, ShipmentLine.sku, ShipmentLine.qty)
+            .join(ShipmentLine, ShipmentLine.shipment_id == Shipment.id)
+            .where(Shipment.order_id == order_id)
+            .order_by(Shipment.distance_km, Shipment.node_id, ShipmentLine.sku)
+        )
+        grouped: dict[str, ShipmentRow] = {}
+        for node_id, distance_km, sku, qty in rows:
+            row = grouped.setdefault(node_id, ShipmentRow(node_id, distance_km, {}))
+            row.lines[sku] = qty  # type: ignore[index]
+        return list(grouped.values())
