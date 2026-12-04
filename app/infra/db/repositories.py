@@ -193,7 +193,13 @@ class StockRepository:
         return await self._apply(held, qty, 0, LedgerReason.HOLD, ref_id)
 
     async def _hold_idle_shard(self, sku: str, node_id: str, qty: int, ref_id: str) -> Held | None:
-        """Hold on a random shard with room that no one else has locked; never waits."""
+        """Hold on a random shard with room that no one else has locked; never waits.
+
+        SKIP LOCKED with LIMIT keeps the lock on any shard it locked and then
+        passed over because a buyer drained it since our snapshot. A failed try
+        is rolled back to drop those locks before we queue anywhere: a stray
+        lock below the shard we wait on would break the lock order.
+        """
         idle = aliased(StockShard)
         pick = (
             select(idle.shard)
@@ -207,7 +213,11 @@ class StockRepository:
             .with_for_update(skip_locked=True)
             .scalar_subquery()
         )
-        return await self._hold_on_shard(sku, node_id, pick, qty, ref_id)
+        async with self._session.begin_nested() as attempt:
+            held = await self._hold_on_shard(sku, node_id, pick, qty, ref_id)
+            if held is None:
+                await attempt.rollback()
+        return held
 
     async def _wait_for_shard(self, sku: str, node_id: str, qty: int, ref_id: str) -> Held | None:
         """All shards with room are busy: queue on a random one (queues stay even).
