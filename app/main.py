@@ -8,6 +8,7 @@ from fastapi import FastAPI
 
 from app.allocation.branch_and_bound import BranchAndBoundAllocator
 from app.api.errors import install_error_handlers
+from app.api.middleware import RequestContext
 from app.api.routes import checkout, health, inventory, reservations, stats
 from app.config import Settings
 from app.domain.ports import PaymentGateway
@@ -24,6 +25,7 @@ from app.services.checkout import (
 from app.services.expiry import HoldExpiryService
 from app.services.reservations import ReservationService
 from app.services.sharding import HotSkuSharding
+from app.tracing import configure_logging
 from app.workers.runner import WorkerPool
 
 
@@ -38,6 +40,7 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resolved = settings or Settings.from_env()
+        configure_logging(resolved.log_level)
         async with AsyncExitStack() as stack:
             engine = create_engine(resolved.database_url, pool_size=resolved.db_pool_size)
             stack.push_async_callback(engine.dispose)
@@ -98,6 +101,7 @@ def create_app(
 
     app = FastAPI(title="Omnichannel Inventory Engine", version="0.1.0", lifespan=lifespan)
     install_error_handlers(app)
+    app.add_middleware(RequestContext)
     app.include_router(health.router)
     app.include_router(reservations.router)
     app.include_router(checkout.router)

@@ -20,6 +20,7 @@ class Settings:
     checkout_wait_seconds: float = 5.0
     hot_sku_shards: int = 0
     hot_sku_holds_per_second: float = 20.0
+    log_level: str = "INFO"
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -40,4 +41,5 @@ class Settings:
             checkout_wait_seconds=float(env("CHECKOUT_WAIT_SECONDS", "5")),
             hot_sku_shards=int(env("HOT_SKU_SHARDS", "0")),
             hot_sku_holds_per_second=float(env("HOT_SKU_HOLDS_PER_SECOND", "20")),
+            log_level=env("LOG_LEVEL", "INFO"),
         )

@@ -1,0 +1,9 @@
+# Scrape each replica directly: request metrics are per replica, while the
+# inventory_* gauges come from Postgres and are the same on both (use max()).
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: inventory
+    static_configs:
+      - targets: ["app1:8000", "app2:8000"]
