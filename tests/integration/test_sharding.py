@@ -98,11 +98,11 @@ async def test_hold_bigger_than_any_shard_pulls_units_back_to_the_row(
 async def test_holds_are_sold_released_and_expired_where_they_were_taken(
     make_replicas, payments, sessions: async_sessionmaker[AsyncSession], clean_engine: AsyncEngine
 ) -> None:
-    replicas = await make_replicas(2, gateway=payments.gateway, hold_ttl_seconds=1)
+    replicas = await make_replicas(2, gateway=payments.gateway, hold_ttl_seconds=3)
     await seed(clean_engine, {"W1": 10}, [("A", "W1", 50, 0)])
     await shard_stock(replicas[0], 4)
 
-    held = [await reserve(replicas[i % 2], f"r{i}", {"A": 1}) for i in range(10)]
+    held = await asyncio.gather(*(reserve(replicas[i % 2], f"r{i}", {"A": 1}) for i in range(10)))
     ids = [body(r)["reservation_id"] for r in held]
     async with clean_engine.connect() as conn:
         on_shards = await conn.scalar(
@@ -115,7 +115,7 @@ async def test_holds_are_sold_released_and_expired_where_they_were_taken(
     declined = await checkout(replicas[0], "c-declined", token="tok_decline", reservation_id=ids[4])
     assert declined.status_code == 402
 
-    await asyncio.sleep(1.1)
+    await asyncio.sleep(3.1)
     sweeper = HoldExpiryService()
     expired = 0
     while handled := await sweeper.expire_due(UnitOfWork(sessions)):
