@@ -7,9 +7,13 @@ x-app: &app
   restart: unless-stopped
   environment: &app-env
     DATABASE_URL: postgresql+asyncpg://inventory:inventory@postgres:5432/inventory
+    PAYMENT_URL: http://payments:8000
+    FAULT_CRASH_AT: ${FAULT_CRASH_AT:-}
   depends_on:
     migrate:
       condition: service_completed_successfully
+    payments:
+      condition: service_healthy
   healthcheck:
     test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/readyz', timeout=2)"]
     interval: 5s
@@ -46,6 +50,23 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+
+  payments:
+    # Fake provider: declines, timeouts, lost and late charges (see its module doc).
+    build: ./harness/mock_payment
+    image: inventory-mock-payments:local
+    environment:
+      MOCK_DECLINE_RATE: ${MOCK_DECLINE_RATE:-0.15}
+      MOCK_TIMEOUT_RATE: ${MOCK_TIMEOUT_RATE:-0.05}
+      MOCK_TIMEOUT_DELAY_S: ${MOCK_TIMEOUT_DELAY_S:-5}
+      MOCK_LATE_DELAY_S: ${MOCK_LATE_DELAY_S:-15}
+    ports:
+      - "8099:8000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
 
   app1:
     <<: *app
