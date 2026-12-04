@@ -2,6 +2,7 @@
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import DBAPIError
 
 from app.api.schemas import ErrorResponse
 from app.domain.errors import (
@@ -37,5 +38,22 @@ async def _handle(_: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(body.model_dump(), status_code=status)
 
 
+# Postgres aborted the transaction to break a deadlock or a serialization
+# conflict. Nothing was written, so the same request may simply be sent again.
+TRANSIENT_SQLSTATES = {"40P01", "40001"}
+
+
+async def _handle_db_error(_: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, DBAPIError)
+    if getattr(exc.orig, "sqlstate", None) not in TRANSIENT_SQLSTATES:
+        raise exc
+    body = ErrorResponse(
+        error="TRANSIENT_CONFLICT",
+        message="the database aborted this request to resolve a conflict; retry it",
+    )
+    return JSONResponse(body.model_dump(), status_code=503, headers={"Retry-After": "1"})
+
+
 def install_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(DomainError, _handle)
+    app.add_exception_handler(DBAPIError, _handle_db_error)

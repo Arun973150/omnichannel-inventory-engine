@@ -10,6 +10,9 @@ x-app: &app
     PAYMENT_URL: http://payments:8000
     FAULT_CRASH_AT: ${FAULT_CRASH_AT:-}
     HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-300}
+    # uvicorn worker processes per replica; each has its own pool of DB_POOL_SIZE.
+    WEB_CONCURRENCY: ${WEB_CONCURRENCY:-2}
+    DB_POOL_SIZE: ${DB_POOL_SIZE:-8}
   depends_on:
     migrate:
       condition: service_completed_successfully
@@ -20,7 +23,7 @@ x-app: &app
     interval: 5s
     timeout: 3s
     retries: 5
-    start_period: 5s
+    start_period: 60s
 
 services:
   postgres:

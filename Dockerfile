@@ -30,7 +30,11 @@ COPY --from=builder /opt/venv /opt/venv
 COPY alembic.ini ./
 COPY migrations ./migrations
 COPY app ./app
+RUN python -m compileall -q app
 USER app
 EXPOSE 8000
+# Worker processes come from $WEB_CONCURRENCY (uvicorn reads it); default 1.
+# A cold import can exceed uvicorn's 5 s worker healthcheck on a busy host.
 CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", \
-     "--no-access-log", "--timeout-graceful-shutdown", "20"]
+     "--no-access-log", "--timeout-graceful-shutdown", "20", \
+     "--timeout-worker-healthcheck", "60"]
