@@ -895,3 +895,73 @@ class OrderRepository:
             row = grouped.setdefault(node_id, ShipmentRow(node_id, distance_km, {}))
             row.lines[sku] = qty  # type: ignore[index]
         return list(grouped.values())
+
+
+def _total(column: Any) -> ColumnElement[int]:
+    return func.coalesce(func.sum(column), 0)
+
+
+@dataclass(frozen=True, slots=True)
+class StockTotals:
+    on_hand: int
+    safety_stock: int
+    reserved: int
+    sold: int
+    sellable: int
+    sharded_rows: int
+
+
+class StatsRepository:
+    """Cluster-wide counts for /stats and /metrics. Read only, takes no locks.
+
+    The counts are plain aggregates: cheap at this scale, but a large shop
+    would keep them in counters instead of scanning orders and reservations.
+    """
+
+    def __init__(self, session: AsyncSession) -> None:
+        self._session = session
+
+    async def stock(self) -> StockTotals:
+        def over_shards(column: Any) -> ColumnElement[int]:
+            return select(_total(column)).scalar_subquery()
+
+        sharded = select(func.count()).select_from(
+            select(StockShard.sku, StockShard.node_id).distinct().subquery()
+        )
+        row = await self._session.execute(
+            select(
+                _total(Stock.on_hand),
+                _total(Stock.safety_stock),
+                _total(Stock.reserved) + over_shards(StockShard.reserved),
+                _total(Stock.sold) + over_shards(StockShard.sold),
+                _total(SELLABLE) + over_shards(SHARD_FREE),
+                sharded.scalar_subquery(),
+            )
+        )
+        return StockTotals(*row.one())
+
+    async def reservations(self) -> dict[ReservationStatus, int]:
+        rows = await self._session.execute(
+            select(Reservation.status, func.count()).group_by(Reservation.status)
+        )
+        return {s: 0 for s in ReservationStatus} | {status: n for status, n in rows}
+
+    async def orders(self) -> dict[OrderStatus, int]:
+        rows = await self._session.execute(
+            select(Order.status, func.count()).group_by(Order.status)
+        )
+        return {s: 0 for s in OrderStatus} | {status: n for status, n in rows}
+
+    async def holds_overdue(self) -> int:
+        """HELD past expires_at: the expiry worker's backlog, normally 0."""
+        return (
+            await self._session.scalar(
+                select(func.count())
+                .select_from(Reservation)
+                .where(
+                    Reservation.status == ReservationStatus.HELD,
+                    Reservation.expires_at < func.now(),
+                )
+            )
+            or 0
+        )

@@ -151,3 +151,20 @@ class OrderResponse(BaseModel):
                 for s in view.shipments
             ],
         )
+
+
+class StockTotalsOut(BaseModel):
+    on_hand: int
+    safety_stock: int
+    reserved: int
+    sold: int
+    sellable: int
+    sharded_rows: int
+
+
+class StatsOut(BaseModel):
+    instance: str
+    stock: StockTotalsOut
+    reservations: dict[str, int]
+    orders: dict[str, int]
+    holds_overdue: int

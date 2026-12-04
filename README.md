@@ -59,6 +59,7 @@ mock provider declines 15 % and times out 5 % of charges.
 | GET | `/orders/{id}` | Order status, amount, shipments |
 | GET | `/inventory/{sku}` | Per node: on hand, safety stock, reserved, sold, sellable, shards |
 | PUT | `/inventory/{sku}/{node}/shards` | Split a hot row into shards by hand (the worker also does it). Idempotent |
+| GET | `/stats` | Whole system at a glance: units held and sold, reservations and orders by status, overdue holds |
 | GET | `/healthz`, `/readyz` | Liveness, and readiness (database reachable) |
 
 Errors are `{"error": CODE, "message": ..., "details": {...}}`: 409
