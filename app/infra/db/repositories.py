@@ -7,19 +7,24 @@ from typing import Any
 from sqlalchemy import (
     ColumnElement,
     Integer,
+    SmallInteger,
     String,
     Update,
+    bindparam,
+    cast,
+    exists,
     func,
     insert,
     literal,
     null,
+    or_,
     select,
     update,
 )
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import JSONB, aggregate_order_by
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import aliased, selectinload
 
 from app.domain.enums import IdempotencyStatus, LedgerReason, OrderStatus, ReservationStatus
 from app.domain.geo import haversine_km
@@ -37,12 +42,35 @@ from app.infra.db.tables import (
     Sku,
     Stock,
     StockLedger,
+    StockShard,
 )
 
-# Units online orders may still take at a node.
+# Units the (sku, node) row itself may still sell; its shards sell `allotted`.
 SELLABLE: ColumnElement[int] = (
-    func.greatest(Stock.on_hand - Stock.safety_stock, 0) - Stock.reserved - Stock.sold
+    func.greatest(Stock.on_hand - Stock.safety_stock, 0)
+    - Stock.reserved
+    - Stock.sold
+    - Stock.allotted
 )
+SHARD_FREE: ColumnElement[int] = StockShard.allotted - StockShard.reserved - StockShard.sold
+
+# Per (sku, node) sums over its shards; no row here means "not sharded".
+_SHARDS = (
+    select(
+        StockShard.sku,
+        StockShard.node_id,
+        func.count().label("n"),
+        func.sum(SHARD_FREE).label("free"),
+        func.sum(StockShard.reserved).label("reserved"),
+        func.sum(StockShard.sold).label("sold"),
+    )
+    .group_by(StockShard.sku, StockShard.node_id)
+    .subquery("shards")
+)
+_ON_SHARDS = (_SHARDS.c.sku == Stock.sku) & (_SHARDS.c.node_id == Stock.node_id)
+# What the (sku, node) can still sell in total: the row plus all of its shards.
+TOTAL_SELLABLE: ColumnElement[int] = SELLABLE + func.coalesce(_SHARDS.c.free, 0)
+IS_SHARDED: ColumnElement[bool] = _SHARDS.c.n.is_not(None)
 
 
 class StockInvariantError(RuntimeError):
@@ -56,13 +84,34 @@ class SellableStock:
     available: int
     lat: float
     lon: float
+    sharded: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class Held:
+    shard: int | None  # None: the units sit on the (sku, node) row itself
+
+
+@dataclass(frozen=True, slots=True)
+class ShardState:
+    sku: str
+    node_id: str
+    row_free: int
+    shard_free: tuple[int, ...]
 
 
 class StockRepository:
     """The only code allowed to change stock counters.
 
     Every change is one atomic conditional UPDATE (never read-modify-write) plus
-    a ledger row in the same transaction.
+    a ledger row, in one statement.
+
+    Lock order, which every transaction that waits for locks follows, so none
+    can deadlock: (sku, node) ascending; within one (sku, node) its shards
+    first, the row last. A conditional UPDATE that waited and then no longer
+    matched keeps its lock in Postgres, so the order must hold for failed
+    attempts too. Rebalancing locks the row first, but with SKIP LOCKED: it
+    never waits, so it can never be part of a cycle.
     """
 
     def __init__(self, session: AsyncSession) -> None:
@@ -71,113 +120,377 @@ class StockRepository:
     async def catalog(self, skus: Collection[str]) -> tuple[set[str], list[SellableStock]]:
         """Which SKUs exist, and where they can still be sold, in one round trip."""
         rows = await self._session.execute(
-            select(Sku.sku, Stock.node_id, SELLABLE, Node.lat, Node.lon)
+            select(Sku.sku, Stock.node_id, TOTAL_SELLABLE, Node.lat, Node.lon, IS_SHARDED)
             .select_from(Sku)
-            .outerjoin(Stock, (Stock.sku == Sku.sku) & (SELLABLE > 0))
+            .outerjoin(Stock, Stock.sku == Sku.sku)
+            .outerjoin(_SHARDS, _ON_SHARDS)
             .outerjoin(Node, Node.id == Stock.node_id)
-            .where(Sku.sku.in_(skus))
+            .where(Sku.sku.in_(skus), or_(Stock.sku.is_(None), TOTAL_SELLABLE > 0))
         )
         known: set[str] = set()
         stock = []
-        for sku, node_id, available, lat, lon in rows:
+        for sku, node_id, available, lat, lon, sharded in rows:
             known.add(sku)
             if node_id is not None:
-                stock.append(SellableStock(sku, node_id, available, lat, lon))
+                stock.append(SellableStock(sku, node_id, available, lat, lon, sharded))
         return known, stock
 
     async def sellable(self, skus: Collection[str]) -> list[SellableStock]:
         rows = await self._session.execute(
-            select(Stock.sku, Stock.node_id, SELLABLE, Node.lat, Node.lon)
+            select(Stock.sku, Stock.node_id, TOTAL_SELLABLE, Node.lat, Node.lon, IS_SHARDED)
             .join(Node, Node.id == Stock.node_id)
-            .where(Stock.sku.in_(skus), SELLABLE > 0)
+            .outerjoin(_SHARDS, _ON_SHARDS)
+            .where(Stock.sku.in_(skus), TOTAL_SELLABLE > 0)
         )
         return [SellableStock(*row) for row in rows]
 
     async def levels(self, sku: str) -> Sequence[Any]:
+        """Per node totals; shards are an internal detail, so their counts are summed in."""
         rows = await self._session.execute(
             select(
                 Stock.node_id,
                 Stock.on_hand,
                 Stock.safety_stock,
-                Stock.reserved,
-                Stock.sold,
-                SELLABLE.label("sellable"),
+                (Stock.reserved + func.coalesce(_SHARDS.c.reserved, 0)).label("reserved"),
+                (Stock.sold + func.coalesce(_SHARDS.c.sold, 0)).label("sold"),
+                TOTAL_SELLABLE.label("sellable"),
+                func.coalesce(_SHARDS.c.n, 0).label("shards"),
             )
+            .outerjoin(_SHARDS, _ON_SHARDS)
             .where(Stock.sku == sku)
             .order_by(Stock.node_id)
         )
         return rows.all()
 
-    async def hold(self, sku: str, node_id: str, qty: int, ref_id: str) -> bool:
-        """Reserve qty units if still sellable. False means someone else got there first."""
-        held = update(Stock).where(Stock.sku == sku, Stock.node_id == node_id, qty <= SELLABLE)
-        return await self._apply(
-            held.values(reserved=Stock.reserved + qty), qty, 0, LedgerReason.HOLD, ref_id
+    async def hold(
+        self, sku: str, node_id: str, qty: int, ref_id: str, *, sharded: bool = False
+    ) -> Held | None:
+        """Reserve qty units if still sellable. None means someone else got there first.
+
+        A plain row has one lock, so its buyers queue on it. A sharded row's
+        buyers take any shard nobody holds; if all are busy they queue on a
+        random shard, so the queues stay even. The row is the last resort: it
+        keeps a reserve for holds no single shard can serve, and pulls units
+        back from idle shards when the stock left is split too thin.
+        """
+        if not sharded:
+            return await self._hold_row(sku, node_id, qty, ref_id)
+        held = await self._hold_idle_shard(sku, node_id, qty, ref_id)
+        held = held or await self._wait_for_shard(sku, node_id, qty, ref_id)
+        held = held or await self._hold_row(sku, node_id, qty, ref_id)
+        if held is None and await self._reclaim(sku, node_id, qty):
+            held = await self._hold_row(sku, node_id, qty, ref_id)
+        return held
+
+    async def _hold_row(self, sku: str, node_id: str, qty: int, ref_id: str) -> Held | None:
+        held = (
+            update(Stock)
+            .where(Stock.sku == sku, Stock.node_id == node_id, qty <= SELLABLE)
+            .values(reserved=Stock.reserved + qty)
+        )
+        return await self._apply(held, qty, 0, LedgerReason.HOLD, ref_id)
+
+    async def _hold_idle_shard(self, sku: str, node_id: str, qty: int, ref_id: str) -> Held | None:
+        """Hold on a random shard with room that no one else has locked; never waits."""
+        idle = aliased(StockShard)
+        pick = (
+            select(idle.shard)
+            .where(
+                idle.sku == sku,
+                idle.node_id == node_id,
+                qty <= idle.allotted - idle.reserved - idle.sold,
+            )
+            .order_by(func.random())
+            .limit(1)
+            .with_for_update(skip_locked=True)
+            .scalar_subquery()
+        )
+        return await self._hold_on_shard(sku, node_id, pick, qty, ref_id)
+
+    async def _wait_for_shard(self, sku: str, node_id: str, qty: int, ref_id: str) -> Held | None:
+        """All shards with room are busy: queue on a random one (queues stay even).
+
+        If it ran dry while we waited, try the next shard up: waits only ever
+        go up in shard order, so the locks they leave behind keep the order.
+        """
+        after: int | None = None
+        while True:
+            pick = select(StockShard.shard).where(
+                StockShard.sku == sku, StockShard.node_id == node_id, qty <= SHARD_FREE
+            )
+            if after is None:
+                pick = pick.order_by(func.random())
+            else:
+                pick = pick.where(StockShard.shard > after).order_by(StockShard.shard)
+            shard = await self._session.scalar(pick.limit(1))
+            if shard is None:
+                return None
+            held = await self._hold_on_shard(sku, node_id, literal(shard), qty, ref_id)
+            if held is not None:
+                return held
+            after = shard
+
+    async def _hold_on_shard(
+        self, sku: str, node_id: str, shard: ColumnElement[int], qty: int, ref_id: str
+    ) -> Held | None:
+        held = (
+            update(StockShard)
+            .where(
+                StockShard.sku == sku,
+                StockShard.node_id == node_id,
+                StockShard.shard == shard,
+                qty <= SHARD_FREE,
+            )
+            .values(reserved=StockShard.reserved + qty)
+        )
+        return await self._apply(held, qty, 0, LedgerReason.HOLD, ref_id)
+
+    async def _reclaim(self, sku: str, node_id: str, qty: int) -> bool:
+        """Pull free units from idle shards back to the row until it can sell qty.
+
+        Takes the row lock (row last, as the order requires), then only shards
+        nobody holds. Moves nothing and returns False if that is not enough.
+        """
+        row_free = await self._session.scalar(
+            select(SELLABLE).where(Stock.sku == sku, Stock.node_id == node_id).with_for_update()
+        )
+        if row_free is None:
+            return False
+        short = qty - row_free
+        idle = await self._session.execute(
+            select(StockShard.shard, SHARD_FREE)
+            .where(StockShard.sku == sku, StockShard.node_id == node_id, SHARD_FREE > 0)
+            .order_by(StockShard.shard)
+            .with_for_update(skip_locked=True)
+        )
+        deltas: dict[int, int] = {}
+        for shard, free in idle:
+            if short <= 0:
+                break
+            deltas[shard] = -min(free, short)
+            short += deltas[shard]
+        if short > 0:
+            return False
+        await self._shift(sku, node_id, deltas)
+        return True
+
+    async def _shift(self, sku: str, node_id: str, deltas: Mapping[int, int]) -> None:
+        """Change shard allotments by deltas, and the row's `allotted` by their sum.
+
+        Callers hold the row and those shards locked, so units only move between
+        rows they own and the (sku, node) total is unchanged.
+        """
+        if not deltas:
+            return
+        shards = StockShard.__table__
+        await self._session.execute(  # one executemany for all shards
+            update(shards)
+            .where(
+                shards.c.sku == sku,
+                shards.c.node_id == node_id,
+                shards.c.shard == bindparam("s"),
+            )
+            .values(allotted=shards.c.allotted + bindparam("d")),
+            [{"s": shard, "d": d} for shard, d in deltas.items()],
+        )
+        await self._session.execute(
+            update(Stock)
+            .where(Stock.sku == sku, Stock.node_id == node_id)
+            .values(allotted=Stock.allotted + sum(deltas.values()))
         )
 
     async def release(
-        self, sku: str, node_id: str, qty: int, reason: LedgerReason, ref_id: str
+        self, sku: str, node_id: str, shard: int | None, qty: int, reason: LedgerReason, ref_id: str
     ) -> None:
-        await self._move(sku, node_id, qty, d_reserved=-qty, d_sold=0, reason=reason, ref=ref_id)
+        await self._move(sku, node_id, shard, qty, d_sold=0, reason=reason, ref=ref_id)
 
-    async def commit_sale(self, sku: str, node_id: str, qty: int, ref_id: str) -> None:
+    async def commit_sale(
+        self, sku: str, node_id: str, shard: int | None, qty: int, ref_id: str
+    ) -> None:
         await self._move(
-            sku, node_id, qty, d_reserved=-qty, d_sold=qty, reason=LedgerReason.COMMIT, ref=ref_id
+            sku, node_id, shard, qty, d_sold=qty, reason=LedgerReason.COMMIT, ref=ref_id
         )
 
     async def _move(
         self,
         sku: str,
         node_id: str,
+        shard: int | None,
         qty: int,
         *,
-        d_reserved: int,
         d_sold: int,
         reason: LedgerReason,
         ref: str,
     ) -> None:
-        moved = (
-            update(Stock)
-            .where(Stock.sku == sku, Stock.node_id == node_id, Stock.reserved >= qty)
-            .values(reserved=Stock.reserved + d_reserved, sold=Stock.sold + d_sold)
-        )
-        if not await self._apply(moved, d_reserved, d_sold, reason, ref):
-            raise StockInvariantError(f"{reason} of {qty} x {sku}@{node_id} for {ref}")
+        """Take qty off `reserved` (and add d_sold to `sold`) where the hold was placed."""
+        moved: Update
+        if shard is None:
+            moved = (
+                update(Stock)
+                .where(Stock.sku == sku, Stock.node_id == node_id, Stock.reserved >= qty)
+                .values(reserved=Stock.reserved - qty, sold=Stock.sold + d_sold)
+            )
+        else:
+            moved = (
+                update(StockShard)
+                .where(
+                    StockShard.sku == sku,
+                    StockShard.node_id == node_id,
+                    StockShard.shard == shard,
+                    StockShard.reserved >= qty,
+                )
+                .values(reserved=StockShard.reserved - qty, sold=StockShard.sold + d_sold)
+            )
+        if await self._apply(moved, -qty, d_sold, reason, ref) is None:
+            raise StockInvariantError(f"{reason} of {qty} x {sku}@{node_id}/{shard} for {ref}")
 
     async def _apply(
         self, change: Update, d_reserved: int, d_sold: int, reason: LedgerReason, ref: str
-    ) -> bool:
+    ) -> Held | None:
         """Run a conditional counter UPDATE and write its ledger row in one statement.
 
-        WITH moved AS (UPDATE stock ... RETURNING sku, node_id)
+        WITH moved AS (UPDATE ... RETURNING sku, node_id, shard)
         INSERT INTO stock_ledger SELECT ... FROM moved
         The ledger row exists exactly when the update matched, and it costs one
         round trip instead of two.
         """
-        moved = change.returning(Stock.sku, Stock.node_id).cte("moved")
+        table = change.table
+        shard = table.c.shard if table is StockShard.__table__ else cast(null(), SmallInteger)
+        moved = change.returning(table.c.sku, table.c.node_id, shard.label("shard")).cte("moved")
         record = (
             insert(StockLedger)
             .add_cte(moved)
             .from_select(
-                ["sku", "node_id", "d_reserved", "d_sold", "reason", "ref_id"],
+                ["sku", "node_id", "shard", "d_reserved", "d_sold", "reason", "ref_id"],
                 select(
                     moved.c.sku,
                     moved.c.node_id,
+                    moved.c.shard,
                     literal(d_reserved, Integer),
                     literal(d_sold, Integer),
                     literal(str(reason), String),
                     literal(ref, String),
                 ),
             )
-            .returning(StockLedger.id)
+            .returning(StockLedger.shard)
         )
-        return await self._session.scalar(record) is not None
+        row = (await self._session.execute(record)).first()
+        return None if row is None else Held(row.shard)
+
+    # --- hot-row sharding -------------------------------------------------
+
+    async def busiest(
+        self, after_id: int | None, min_holds: int
+    ) -> tuple[list[tuple[str, str]], int]:
+        """Unsharded (sku, node) rows with at least min_holds holds since after_id.
+
+        Reads only ledger rows newer than the caller's cursor (a primary key
+        range scan) and returns the new cursor. after_id None only sets it.
+        """
+        last = await self._session.scalar(select(func.coalesce(func.max(StockLedger.id), 0)))
+        assert last is not None
+        if after_id is None:
+            return [], last
+        rows = await self._session.execute(
+            select(StockLedger.sku, StockLedger.node_id)
+            .where(
+                StockLedger.id > after_id,
+                StockLedger.id <= last,
+                StockLedger.reason == LedgerReason.HOLD,
+                ~exists().where(
+                    StockShard.sku == StockLedger.sku, StockShard.node_id == StockLedger.node_id
+                ),
+            )
+            .group_by(StockLedger.sku, StockLedger.node_id)
+            .having(func.count() >= min_holds)
+        )
+        return [(sku, node_id) for sku, node_id in rows], last
+
+    async def add_shards(self, sku: str, node_id: str, count: int) -> bool:
+        """Create shards 0..count-1 (existing ones are kept). False if no such row."""
+        exists = await self._session.scalar(
+            select(Stock.sku).where(Stock.sku == sku, Stock.node_id == node_id)
+        )
+        if exists is None:
+            return False
+        await self._session.execute(
+            pg_insert(StockShard)
+            .values([{"sku": sku, "node_id": node_id, "shard": i} for i in range(count)])
+            .on_conflict_do_nothing()
+        )
+        return True
+
+    async def shard_states(self) -> list[ShardState]:
+        """Free units on every sharded row and each of its shards (no locks taken)."""
+        rows = await self._session.execute(
+            select(
+                Stock.sku,
+                Stock.node_id,
+                SELLABLE,
+                func.array_agg(aggregate_order_by(SHARD_FREE, StockShard.shard)),
+            )
+            .join(StockShard, (StockShard.sku == Stock.sku) & (StockShard.node_id == Stock.node_id))
+            .group_by(Stock.sku, Stock.node_id)
+        )
+        return [ShardState(sku, node, row_free, tuple(free)) for sku, node, row_free, free in rows]
+
+    async def rebalance(self, sku: str, node_id: str, targets: Sequence[int]) -> bool:
+        """Move free units between the row and its shards so shard i has targets[i] free.
+
+        Never waits for a lock: the row and only the shards nobody holds right
+        now are locked (SKIP LOCKED); busy shards keep what they have. Units only
+        move between rows this transaction locked, so the sum is unchanged and
+        both CHECKs hold. A shard gets less than its target if the locked rows
+        do not have enough. False if the row itself was busy.
+        """
+        row_free = await self._session.scalar(
+            select(SELLABLE)
+            .where(Stock.sku == sku, Stock.node_id == node_id)
+            .with_for_update(skip_locked=True)
+        )
+        if row_free is None:
+            return False
+        shards = (
+            await self._session.execute(
+                select(StockShard.shard, SHARD_FREE)
+                .where(StockShard.sku == sku, StockShard.node_id == node_id)
+                .order_by(StockShard.shard)
+                .with_for_update(skip_locked=True)
+            )
+        ).all()
+        budget = row_free + sum(free for _, free in shards)
+        deltas: dict[int, int] = {}
+        for shard, free in shards:
+            give = min(targets[shard] if shard < len(targets) else 0, budget)
+            budget -= give
+            if give != free:
+                deltas[shard] = give - free
+        await self._shift(sku, node_id, deltas)
+        return True
+        await self._session.execute(
+            update(StockShard)
+            .where(
+                StockShard.sku == sku,
+                StockShard.node_id == node_id,
+                StockShard.shard == bindparam("s"),
+            )
+            .values(allotted=StockShard.allotted + bindparam("d")),
+            deltas,
+            execution_options={"synchronize_session": False},
+        )
+        await self._session.execute(
+            update(Stock)
+            .where(Stock.sku == sku, Stock.node_id == node_id)
+            .values(allotted=Stock.allotted + sum(d["d"] for d in deltas))
+        )
+        return True
 
 
 @dataclass(frozen=True, slots=True)
 class FulfilmentLine:
     sku: str
     node_id: str
+    shard: int | None
     qty: int
     distance_km: float
 
@@ -194,9 +507,13 @@ class ReservationRepository:
         ship_lat: float,
         ship_lon: float,
         assignments: Sequence[Assignment],
+        shards: Mapping[tuple[str, str], int | None],
         explanation: dict[str, Any],
     ) -> datetime:
-        """Insert the reservation and its lines; returns the expiry (database clock)."""
+        """Insert the reservation and its lines; returns the expiry (database clock).
+
+        shards says where each (sku, node) hold was placed, so it is released there.
+        """
         expires_at = await self._session.scalar(
             insert(Reservation)
             .values(
@@ -212,7 +529,13 @@ class ReservationRepository:
         await self._session.execute(
             insert(ReservationLine),
             [
-                {"reservation_id": reservation_id, "sku": a.sku, "node_id": a.node_id, "qty": a.qty}
+                {
+                    "reservation_id": reservation_id,
+                    "sku": a.sku,
+                    "node_id": a.node_id,
+                    "shard": shards.get((a.sku, a.node_id)),
+                    "qty": a.qty,
+                }
                 for a in assignments
             ],
         )
@@ -266,6 +589,7 @@ class ReservationRepository:
             select(
                 ReservationLine.sku,
                 ReservationLine.node_id,
+                ReservationLine.shard,
                 ReservationLine.qty,
                 Reservation.ship_lat,
                 Reservation.ship_lon,
@@ -278,8 +602,8 @@ class ReservationRepository:
             .order_by(ReservationLine.sku, ReservationLine.node_id)
         )
         return [
-            FulfilmentLine(sku, node_id, qty, haversine_km(ship_lat, ship_lon, lat, lon))
-            for sku, node_id, qty, ship_lat, ship_lon, lat, lon in rows
+            FulfilmentLine(sku, node_id, shard, qty, haversine_km(ship_lat, ship_lon, lat, lon))
+            for sku, node_id, shard, qty, ship_lat, ship_lon, lat, lon in rows
         ]
 
     async def lock_expired(self, limit: int) -> list[Reservation]:

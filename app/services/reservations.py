@@ -57,8 +57,9 @@ class ReservationService:
                 stock = await uow.stock.sellable(demand.keys())
             plan = self._allocator.plan(cmd.lines, _node_options(stock, cmd))
             reservation_id = uuid.uuid4()
+            sharded = {(row.sku, row.node_id) for row in stock if row.sharded}
             try:
-                await self._hold(uow, plan, str(reservation_id))
+                shards = await self._hold(uow, plan, sharded, str(reservation_id))
             except _HoldLost:
                 continue
 
@@ -68,23 +69,33 @@ class ReservationService:
                 ship_lat=cmd.ship_lat,
                 ship_lon=cmd.ship_lon,
                 assignments=plan.assignments,
+                shards=shards,
                 explanation=dict(plan.explanation),
             )
             return ReservationResult(reservation_id, expires_at, plan)
 
         raise StockContention()
 
-    async def _hold(self, uow: UnitOfWork, plan: Plan, ref_id: str) -> None:
+    async def _hold(
+        self, uow: UnitOfWork, plan: Plan, sharded: set[tuple[str, str]], ref_id: str
+    ) -> dict[tuple[str, str], int | None]:
+        """Hold every assignment; returns the shard each one landed on (None: the row)."""
         # Fixed lock order across all transactions rules out deadlocks.
         holds = sorted(plan.assignments, key=lambda a: (a.sku, a.node_id))
+        placed: dict[tuple[str, str], int | None] = {}
+
         # Always in a savepoint, even for one hold: an UPDATE that waited for a
         # row and then no longer matched still keeps that row locked. Rolling
         # back the savepoint drops the lock before we re-plan onto other rows;
         # keeping it would break the lock order and can deadlock.
         async with uow.savepoint():
             for a in holds:
-                if not await uow.stock.hold(a.sku, a.node_id, a.qty, ref_id):
+                key = (a.sku, a.node_id)
+                held = await uow.stock.hold(*key, a.qty, ref_id, sharded=key in sharded)
+                if held is None:
                     raise _HoldLost
+                placed[key] = held.shard
+        return placed
 
 
 def _node_options(stock: Sequence[SellableStock], cmd: ReserveCommand) -> list[NodeOption]:

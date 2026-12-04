@@ -248,7 +248,9 @@ class CheckoutSaga:
                 return True
             lines = await uow.reservations.fulfilment_lines(order.reservation_id)
             for line in lines:  # already in (sku, node) lock order
-                await uow.stock.commit_sale(line.sku, line.node_id, line.qty, str(order_id))
+                await uow.stock.commit_sale(
+                    line.sku, line.node_id, line.shard, line.qty, str(order_id)
+                )
 
             by_node: dict[str, ShipmentRow] = {}
             for line in lines:
@@ -276,7 +278,12 @@ class CheckoutSaga:
                 return
             for line in await uow.reservations.fulfilment_lines(order.reservation_id):
                 await uow.stock.release(
-                    line.sku, line.node_id, line.qty, LedgerReason.RELEASE, str(order_id)
+                    line.sku,
+                    line.node_id,
+                    line.shard,
+                    line.qty,
+                    LedgerReason.RELEASE,
+                    str(order_id),
                 )
             await uow.reservations.set_status(order.reservation_id, ReservationStatus.RELEASED)
             await uow.orders.transition(order, status)
