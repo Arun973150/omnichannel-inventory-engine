@@ -1,6 +1,7 @@
 """The one place where domain errors become HTTP status codes."""
 
 from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from sqlalchemy.exc import DBAPIError
 
@@ -54,6 +55,21 @@ async def _handle_db_error(_: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(body.model_dump(), status_code=503, headers={"Retry-After": "1"})
 
 
+async def _handle_invalid(_: Request, exc: Exception) -> JSONResponse:
+    """422 in the usual error shape. The input is not echoed back: it may be
+    large, or a float such as NaN that JSON cannot carry."""
+    assert isinstance(exc, RequestValidationError)
+    errors = [
+        {"loc": [str(part) for part in e["loc"]], "msg": e["msg"], "type": e["type"]}
+        for e in exc.errors()
+    ]
+    body = ErrorResponse(
+        error="INVALID_REQUEST", message="request failed validation", details={"errors": errors}
+    )
+    return JSONResponse(body.model_dump(), status_code=422)
+
+
 def install_error_handlers(app: FastAPI) -> None:
+    app.add_exception_handler(RequestValidationError, _handle_invalid)
     app.add_exception_handler(DomainError, _handle)
     app.add_exception_handler(DBAPIError, _handle_db_error)
