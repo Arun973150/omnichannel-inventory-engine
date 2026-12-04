@@ -26,7 +26,10 @@ from sqlalchemy.pool import NullPool
 from app.config import Settings
 from app.infra.db.session import create_session_factory
 from app.infra.db.tables import Base
+from app.infra.payment_http import HttpPaymentGateway
 from app.main import create_app
+from harness.mock_payment.app import MockConfig, create_mock_app
+from tests.integration.helpers import Payments, Replica
 
 TEST_DATABASE_URL = os.environ.get(
     "TEST_DATABASE_URL",
@@ -43,6 +46,15 @@ async def _recreate_database(url: str) -> None:
         await conn.execute(text(f'DROP DATABASE IF EXISTS "{target.database}" WITH (FORCE)'))
         await conn.execute(text(f'CREATE DATABASE "{target.database}"'))
     await admin.dispose()
+
+
+FAST_SAGA = {
+    "payment_timeout_seconds": 0.2,
+    "lease_ttl_seconds": 0.3,
+    "unknown_grace_seconds": 0.3,
+    "saga_retry_seconds": 0.05,
+    "checkout_wait_seconds": 3.0,
+}
 
 
 @pytest.fixture(scope="session")
@@ -77,19 +89,25 @@ async def make_replicas(
     """Start independent app instances (own pools) sharing one database, like prod.
 
     Background workers are off unless a test turns them on, so tests control timing.
+    Saga timings are shrunk so recovery paths run in well under a second.
     """
     async with AsyncExitStack() as stack:
+        started = 0
 
-        async def make(count: int = 2, **overrides: Any) -> list[AsyncClient]:
+        async def make(
+            count: int = 2, *, gateway: Any = None, faults: Any = None, **overrides: Any
+        ) -> list[Replica]:
+            nonlocal started
             clients = []
-            for i in range(count):
-                options = {"workers_enabled": False, **overrides}
-                app = create_app(
-                    Settings(database_url=database_url, instance_id=f"replica-{i + 1}", **options)
+            for _ in range(count):
+                started += 1
+                options = {**FAST_SAGA, "workers_enabled": False, **overrides}
+                settings = Settings(
+                    database_url=database_url, instance_id=f"replica-{started}", **options
                 )
+                app = create_app(settings, payment_gateway=gateway, faults=faults)
                 await stack.enter_async_context(app.router.lifespan_context(app))
-                client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
-                clients.append(await stack.enter_async_context(client))
+                clients.append(await stack.enter_async_context(Replica(app)))
             return clients
 
         yield make
@@ -118,3 +136,25 @@ async def session(clean_engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
         finally:
             await session.close()
             await outer.rollback()
+
+
+@pytest.fixture
+async def make_payments() -> AsyncIterator[Callable[..., Awaitable[Payments]]]:
+    """An in-process mock provider plus the real HTTP gateway pointed at it."""
+    async with AsyncExitStack() as stack:
+
+        async def make(**config: Any) -> Payments:
+            options = {"decline_rate": 0.0, "timeout_rate": 0.0, "timeout_delay_s": 1.0, **config}
+            mock = create_mock_app(MockConfig(**options))
+            client = AsyncClient(transport=ASGITransport(app=mock), base_url="http://payments")
+            await stack.enter_async_context(client)
+            return Payments(
+                client, HttpPaymentGateway(client, FAST_SAGA["payment_timeout_seconds"])
+            )
+
+        yield make
+
+
+@pytest.fixture
+async def payments(make_payments: Callable[..., Awaitable[Payments]]) -> Payments:
+    return await make_payments()

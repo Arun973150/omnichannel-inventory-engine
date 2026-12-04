@@ -1,55 +1,97 @@
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
 
+import httpx
 from fastapi import FastAPI
 
 from app.allocation.branch_and_bound import BranchAndBoundAllocator
 from app.api.errors import install_error_handlers
-from app.api.routes import health, inventory, reservations
+from app.api.routes import checkout, health, inventory, reservations
 from app.config import Settings
+from app.domain.ports import PaymentGateway
+from app.faults import Faults
 from app.infra.db.session import create_engine, create_session_factory
 from app.infra.db.uow import UnitOfWork
+from app.infra.payment_http import HttpPaymentGateway
+from app.services.checkout import (
+    CheckoutSaga,
+    CheckoutService,
+    SagaRecoveryService,
+    SagaSettings,
+)
 from app.services.expiry import HoldExpiryService
 from app.services.reservations import ReservationService
 from app.workers.runner import WorkerPool
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+def create_app(
+    settings: Settings | None = None,
+    *,
+    payment_gateway: PaymentGateway | None = None,
+    faults: Faults | None = None,
+) -> FastAPI:
     """Composition root: builds infrastructure and services, then wires them in."""
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resolved = settings or Settings.from_env()
-        engine = create_engine(resolved.database_url, pool_size=resolved.db_pool_size)
-        allocator = BranchAndBoundAllocator(budget_ms=resolved.allocation_budget_ms)
+        async with AsyncExitStack() as stack:
+            engine = create_engine(resolved.database_url, pool_size=resolved.db_pool_size)
+            stack.push_async_callback(engine.dispose)
+            sessions = create_session_factory(engine)
 
-        app.state.settings = resolved
-        app.state.engine = engine
-        app.state.sessions = create_session_factory(engine)
-        app.state.reservation_service = ReservationService(
-            allocator, timedelta(seconds=resolved.hold_ttl_seconds)
-        )
+            def uow() -> UnitOfWork:
+                return UnitOfWork(sessions)
 
-        def uow() -> UnitOfWork:
-            return UnitOfWork(app.state.sessions)
+            gateway = payment_gateway
+            if gateway is None:
+                client = httpx.AsyncClient(base_url=resolved.payment_url)
+                await stack.enter_async_context(client)
+                gateway = HttpPaymentGateway(client, resolved.payment_timeout_seconds)
 
-        workers = WorkerPool()
-        if resolved.workers_enabled:
-            expiry = HoldExpiryService()
-            workers.start(
-                "hold-expiry", lambda: expiry.expire_due(uow()), resolved.sweep_interval_seconds
+            saga_settings = SagaSettings(
+                owner=resolved.instance_id,
+                lease=timedelta(seconds=resolved.lease_ttl_seconds),
+                unknown_grace=timedelta(seconds=resolved.unknown_grace_seconds),
+                retry_delay=timedelta(seconds=resolved.saga_retry_seconds),
             )
-        try:
+            reservation_service = ReservationService(
+                BranchAndBoundAllocator(budget_ms=resolved.allocation_budget_ms),
+                timedelta(seconds=resolved.hold_ttl_seconds),
+            )
+            saga = CheckoutSaga(
+                uow,
+                gateway,
+                checkout.present_checkout,
+                saga_settings,
+                faults or Faults.from_env(),
+            )
+
+            app.state.settings = resolved
+            app.state.engine = engine
+            app.state.sessions = sessions
+            app.state.reservation_service = reservation_service
+            app.state.checkout_service = CheckoutService(reservation_service, saga_settings)
+            app.state.checkout_saga = saga
+            app.state.saga_recovery = SagaRecoveryService(uow, saga, saga_settings)
+            app.state.hold_expiry = HoldExpiryService()
+
+            workers = WorkerPool()
+            stack.push_async_callback(workers.stop)
+            if resolved.workers_enabled:
+                interval = resolved.sweep_interval_seconds
+                workers.start(
+                    "hold-expiry", lambda: app.state.hold_expiry.expire_due(uow()), interval
+                )
+                workers.start("saga-recovery", app.state.saga_recovery.resume_due, interval)
             yield
-        finally:
-            await workers.stop()
-            await engine.dispose()
 
     app = FastAPI(title="Omnichannel Inventory Engine", version="0.1.0", lifespan=lifespan)
     install_error_handlers(app)
     app.include_router(health.router)
     app.include_router(reservations.router)
+    app.include_router(checkout.router)
     app.include_router(inventory.router)
     return app
 

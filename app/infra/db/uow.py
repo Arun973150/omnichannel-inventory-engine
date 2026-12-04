@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, AsyncSessionTransaction, async_
 
 from app.infra.db.repositories import (
     IdempotencyRepository,
+    OrderRepository,
     ReservationRepository,
     StockRepository,
 )
@@ -23,6 +24,7 @@ class UnitOfWork:
     stock: StockRepository
     reservations: ReservationRepository
     idempotency: IdempotencyRepository
+    orders: OrderRepository
 
     def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
         self._sessions = sessions
@@ -32,6 +34,7 @@ class UnitOfWork:
         self.stock = StockRepository(self.session)
         self.reservations = ReservationRepository(self.session)
         self.idempotency = IdempotencyRepository(self.session)
+        self.orders = OrderRepository(self.session)
         return self
 
     async def __aexit__(
@@ -40,10 +43,10 @@ class UnitOfWork:
         exc: BaseException | None,
         tb: TracebackType | None,
     ) -> None:
-        try:
-            await self.session.rollback()
-        finally:
-            await self.session.close()
+        # close() rolls back anything uncommitted and returns the connection, but
+        # unlike rollback() it does not expire loaded objects, so callers may keep
+        # reading the (detached) rows they fetched.
+        await self.session.close()
 
     async def commit(self) -> None:
         await self.session.commit()

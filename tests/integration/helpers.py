@@ -1,12 +1,36 @@
+import asyncio
+import uuid
 from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 
-from httpx import AsyncClient, Response
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient, Response
 from sqlalchemy import func, insert, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from app.domain.enums import NodeKind
-from app.infra.db.tables import Node, Reservation, Sku, Stock, StockLedger
+from app.domain.enums import NodeKind, OrderStatus
+from app.domain.order_status import TERMINAL
+from app.infra.db.tables import Node, Order, Reservation, Sku, Stock, StockLedger
+from app.infra.payment_http import HttpPaymentGateway
+
+
+class Replica(AsyncClient):
+    """A test client bound to one app instance, with access to its services."""
+
+    def __init__(self, app: FastAPI) -> None:
+        super().__init__(transport=ASGITransport(app=app), base_url="http://test")
+        self.app = app
+
+
+@dataclass(frozen=True, slots=True)
+class Payments:
+    client: AsyncClient  # talks to the mock provider directly
+    gateway: HttpPaymentGateway  # what the app uses
+
+    async def ledger(self) -> dict[str, Any]:
+        return (await self.client.get("/ledger")).json()
+
 
 KM_PER_DEGREE = 111.19492664455873  # along the equator, matching haversine_km
 HOME = {"lat": 0.0, "lon": 0.0}
@@ -92,3 +116,29 @@ async def reservation_count(engine: AsyncEngine) -> int:
 
 def body(response: Response) -> dict[str, Any]:
     return response.json()
+
+
+async def checkout(
+    client: AsyncClient, key: str, *, token: str = "tok_ok", **payload: Any
+) -> Response:
+    return await client.post(
+        "/checkout", json={"payment_token": token, **payload}, headers={"Idempotency-Key": key}
+    )
+
+
+async def order_status(engine: AsyncEngine, order_id: str | uuid.UUID) -> OrderStatus:
+    async with engine.connect() as conn:
+        return await conn.scalar(select(Order.status).where(Order.id == uuid.UUID(str(order_id))))
+
+
+async def drive_recovery(
+    replica: Replica, engine: AsyncEngine, order_id: str | uuid.UUID, timeout_s: float = 5.0
+) -> OrderStatus:
+    """Run one replica's recovery worker by hand until the order is finished."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while (status := await order_status(engine, order_id)) not in TERMINAL:
+        assert loop.time() < deadline, f"order {order_id} stuck in {status}"
+        await replica.app.state.saga_recovery.resume_due()
+        await asyncio.sleep(0.02)
+    return status
