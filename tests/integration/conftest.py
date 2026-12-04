@@ -6,18 +6,25 @@ TEST_DATABASE_URL (it must point at a database name the tests may drop).
 
 import asyncio
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack
+from typing import Any
 
 import pytest
 from alembic import command
 from alembic.config import Config
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import make_url, text
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.pool import NullPool
 
 from app.config import Settings
+from app.infra.db.session import create_session_factory
 from app.infra.db.tables import Base
 from app.main import create_app
 
@@ -64,18 +71,38 @@ async def clean_engine(engine: AsyncEngine) -> AsyncEngine:
 
 
 @pytest.fixture
-async def replicas(
+async def make_replicas(
     database_url: str, clean_engine: AsyncEngine
-) -> AsyncIterator[list[AsyncClient]]:
-    """Two independent app instances (own pools) sharing one database, like prod."""
+) -> AsyncIterator[Callable[..., Awaitable[list[AsyncClient]]]]:
+    """Start independent app instances (own pools) sharing one database, like prod.
+
+    Background workers are off unless a test turns them on, so tests control timing.
+    """
     async with AsyncExitStack() as stack:
-        clients = []
-        for name in ("replica-1", "replica-2"):
-            app = create_app(Settings(database_url=database_url, instance_id=name))
-            await stack.enter_async_context(app.router.lifespan_context(app))
-            client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
-            clients.append(await stack.enter_async_context(client))
-        yield clients
+
+        async def make(count: int = 2, **overrides: Any) -> list[AsyncClient]:
+            clients = []
+            for i in range(count):
+                options = {"workers_enabled": False, **overrides}
+                app = create_app(
+                    Settings(database_url=database_url, instance_id=f"replica-{i + 1}", **options)
+                )
+                await stack.enter_async_context(app.router.lifespan_context(app))
+                client = AsyncClient(transport=ASGITransport(app=app), base_url="http://test")
+                clients.append(await stack.enter_async_context(client))
+            return clients
+
+        yield make
+
+
+@pytest.fixture
+async def replicas(make_replicas: Callable[..., Awaitable[list[AsyncClient]]]) -> list[AsyncClient]:
+    return await make_replicas()
+
+
+@pytest.fixture
+def sessions(clean_engine: AsyncEngine) -> async_sessionmaker[AsyncSession]:
+    return create_session_factory(clean_engine)
 
 
 @pytest.fixture

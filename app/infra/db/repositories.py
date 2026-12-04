@@ -172,6 +172,29 @@ class ReservationRepository:
             .options(selectinload(Reservation.lines))
         )
 
+    async def lock_expired(self, limit: int) -> list[Reservation]:
+        """Lock HELD reservations past their expiry (by database time).
+
+        SKIP LOCKED lets sweepers on every replica run at once without ever
+        picking the same reservation, and without waiting on each other.
+        """
+        rows = await self._session.scalars(
+            select(Reservation)
+            .where(
+                Reservation.status == ReservationStatus.HELD, Reservation.expires_at < func.now()
+            )
+            .order_by(Reservation.expires_at)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+            .options(selectinload(Reservation.lines))
+        )
+        return list(rows)
+
+    async def set_status(self, reservation_id: uuid.UUID, status: ReservationStatus) -> None:
+        await self._session.execute(
+            update(Reservation).where(Reservation.id == reservation_id).values(status=status)
+        )
+
 
 class IdempotencyRepository:
     def __init__(self, session: AsyncSession) -> None:
