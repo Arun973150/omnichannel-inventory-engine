@@ -7,12 +7,12 @@ safe retries and crash recovery.
 
 ```bash
 docker compose up --build
-curl http://localhost:8080/readyz
+curl http://localhost:8090/readyz
 ```
 
 | Service  | URL                     |
 |----------|-------------------------|
-| API (LB) | http://localhost:8080   |
+| API (LB) | http://localhost:8090   |
 | Replica 1| http://localhost:8001   |
 | Replica 2| http://localhost:8002   |
 | Postgres | localhost:55432         |

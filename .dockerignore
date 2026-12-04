@@ -1,0 +1,8 @@
+# Allowlist: only what the image needs.
+*
+!pyproject.toml
+!uv.lock
+!alembic.ini
+!app/
+!migrations/
+**/__pycache__
