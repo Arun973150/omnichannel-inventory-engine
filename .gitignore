@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Local env and editors
+.env
+.vscode/
+.idea/
+
+# Never commit reference documents
+*.pdf
+*.docx
+
+# Harness output
+harness/out/
