@@ -129,7 +129,7 @@ class _Search:
         self.expansions += 1
         if self.expansions > self._max_expansions:
             raise _BudgetExceeded
-        if self.expansions % 64 == 0 and time.perf_counter() > self._deadline:
+        if self.expansions % 8 == 0 and time.perf_counter() > self._deadline:
             raise _BudgetExceeded
 
     def _dfs(self, chosen: frozenset[str], need: Mapping[str, int], metres: int) -> None:

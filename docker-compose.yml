@@ -9,6 +9,7 @@ x-app: &app
     DATABASE_URL: postgresql+asyncpg://inventory:inventory@postgres:5432/inventory
     PAYMENT_URL: http://payments:8000
     FAULT_CRASH_AT: ${FAULT_CRASH_AT:-}
+    HOLD_TTL_SECONDS: ${HOLD_TTL_SECONDS:-300}
   depends_on:
     migrate:
       condition: service_completed_successfully
