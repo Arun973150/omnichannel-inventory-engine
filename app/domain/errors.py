@@ -49,3 +49,18 @@ class IdempotencyKeyReused(DomainError):
 
     def __init__(self) -> None:
         super().__init__("idempotency key was already used with a different request body")
+
+
+class ReservationNotActive(DomainError):
+    """The reservation expired, was released, or is already being checked out."""
+
+    code = "RESERVATION_NOT_ACTIVE"
+
+
+class RequestInProgress(DomainError):
+    """The first call with this idempotency key has not produced an answer yet."""
+
+    code = "REQUEST_IN_PROGRESS"
+
+    def __init__(self) -> None:
+        super().__init__("the original request is still being processed, retry shortly")

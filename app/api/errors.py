@@ -9,6 +9,8 @@ from app.domain.errors import (
     IdempotencyKeyReused,
     NotFound,
     OutOfStock,
+    RequestInProgress,
+    ReservationNotActive,
     StockContention,
     UnknownSku,
 )
@@ -19,6 +21,8 @@ _STATUS: dict[type[DomainError], int] = {
     UnknownSku: 422,
     IdempotencyKeyReused: 422,
     NotFound: 404,
+    ReservationNotActive: 409,
+    RequestInProgress: 409,
 }
 
 
