@@ -68,6 +68,9 @@ services:
       MOCK_TIMEOUT_RATE: ${MOCK_TIMEOUT_RATE:-0.05}
       MOCK_TIMEOUT_DELAY_S: ${MOCK_TIMEOUT_DELAY_S:-5}
       MOCK_LATE_DELAY_S: ${MOCK_LATE_DELAY_S:-15}
+      MOCK_STATE_PATH: /data/payments.db  # survives a restart, like a real provider
+    volumes:
+      - paydata:/data
     ports:
       - "8099:8000"
     healthcheck:
@@ -106,3 +109,4 @@ services:
 
 volumes:
   pgdata:
+  paydata:
