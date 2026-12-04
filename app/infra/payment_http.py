@@ -1,0 +1,58 @@
+import asyncio
+
+import httpx
+
+from app.domain.enums import ChargeResult, ChargeState
+
+_STATE = {
+    "succeeded": ChargeState.CHARGED,
+    "declined": ChargeState.DECLINED,
+    "voided": ChargeState.NOT_CHARGED,
+}
+
+
+class HttpPaymentGateway:
+    """Client for the payment provider. Anything ambiguous maps to UNKNOWN, never a guess.
+
+    Every call has a hard deadline: httpx timeouts are per phase (connect, read...),
+    so a slow trickle of bytes could otherwise hold a checkout open far longer.
+    """
+
+    def __init__(self, client: httpx.AsyncClient, timeout_s: float) -> None:
+        self._client = client
+        self._timeout_s = timeout_s
+
+    async def _send(self, method: str, path: str, **kwargs: object) -> httpx.Response | None:
+        try:
+            async with asyncio.timeout(self._timeout_s):
+                return await self._client.request(method, path, **kwargs)  # type: ignore[arg-type]
+        except (httpx.HTTPError, TimeoutError):
+            return None
+
+    async def charge(self, key: str, amount_minor: int, token: str | None) -> ChargeResult:
+        response = await self._send(
+            "POST", "/charges", json={"key": key, "amount_minor": amount_minor, "token": token}
+        )
+        if response is None:
+            return ChargeResult.UNKNOWN
+        if response.status_code == 200 and response.json().get("status") == "succeeded":
+            return ChargeResult.APPROVED
+        if response.status_code == 402:
+            return ChargeResult.DECLINED
+        return ChargeResult.UNKNOWN
+
+    async def lookup(self, key: str) -> ChargeState:
+        response = await self._send("GET", f"/charges/{key}")
+        if response is None:
+            return ChargeState.UNKNOWN
+        if response.status_code == 404:
+            return ChargeState.NOT_FOUND
+        if response.status_code == 200:
+            return _STATE.get(response.json().get("status"), ChargeState.UNKNOWN)
+        return ChargeState.UNKNOWN
+
+    async def void(self, key: str) -> ChargeState:
+        response = await self._send("POST", f"/charges/{key}/void")
+        if response is None or response.status_code not in (200, 409):
+            return ChargeState.UNKNOWN
+        return _STATE.get(response.json().get("status"), ChargeState.UNKNOWN)
