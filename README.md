@@ -63,7 +63,7 @@ mock provider declines 15 % and times out 5 % of charges.
 
 Errors are `{"error": CODE, "message": ..., "details": {...}}`: 409
 `OUT_OF_STOCK` / `STOCK_CONTENTION` / `RESERVATION_NOT_ACTIVE` /
-`REQUEST_IN_PROGRESS`, 422 `UNKNOWN_SKU` / `IDEMPOTENCY_KEY_REUSED`, and 503
+`REQUEST_IN_PROGRESS`, 422 `INVALID_REQUEST` / `UNKNOWN_SKU` / `IDEMPOTENCY_KEY_REUSED`, and 503
 `TRANSIENT_CONFLICT` (safe to retry with the same key).
 
 ## Tests

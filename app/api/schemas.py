@@ -1,22 +1,26 @@
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Annotated, Any
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field, StringConstraints, model_validator
 
 from app.domain.models import CartLine, Plan
 from app.services.checkout import CheckoutCommand, OrderView
 from app.services.reservations import ReservationResult, ReserveCommand
 
+# Printable text only: Postgres cannot store NUL, and no code needs control chars.
+PRINTABLE = r"^[^\x00-\x1f\x7f]+$"
+Code = Annotated[str, StringConstraints(min_length=1, max_length=64, pattern=PRINTABLE)]
+
 
 class LineIn(BaseModel):
-    sku: str = Field(min_length=1, max_length=64)
-    qty: int = Field(ge=1, le=1000)
+    sku: Code
+    qty: int = Field(ge=1, le=1000, strict=True)
 
 
 class ShipTo(BaseModel):
-    lat: float = Field(ge=-90, le=90)
-    lon: float = Field(ge=-180, le=180)
+    lat: float = Field(ge=-90, le=90, allow_inf_nan=False)
+    lon: float = Field(ge=-180, le=180, allow_inf_nan=False)
 
 
 class ReservationRequest(BaseModel):
@@ -105,7 +109,7 @@ class CheckoutRequest(BaseModel):
     reservation_id: uuid.UUID | None = None
     lines: list[LineIn] | None = Field(default=None, min_length=1, max_length=100)
     ship_to: ShipTo | None = None
-    payment_token: str | None = Field(default=None, max_length=64)
+    payment_token: Code | None = None
 
     @model_validator(mode="after")
     def _one_source(self) -> "CheckoutRequest":
