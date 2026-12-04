@@ -57,6 +57,7 @@ def build_plan(
         assignments=tuple(sorted(assignments, key=lambda a: (a.node_id, a.sku))),
         node_ids=tuple(n.node_id for n in ordered),
         total_distance_km=round(sum(n.distance_km for n in ordered), 3),
+        distances_km={n.node_id: n.distance_km for n in ordered},
         explanation=explanation,
     )
 
