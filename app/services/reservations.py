@@ -47,12 +47,14 @@ class ReservationService:
 
     async def reserve(self, uow: UnitOfWork, cmd: ReserveCommand) -> ReservationResult:
         demand = merge_demand(cmd.lines)
-        unknown = set(demand) - await uow.stock.known_skus(demand.keys())
+        known, stock = await uow.stock.catalog(demand.keys())
+        unknown = set(demand) - known
         if unknown:
             raise UnknownSku(unknown)
 
-        for _ in range(self.MAX_ATTEMPTS):
-            stock = await uow.stock.sellable(demand.keys())
+        for attempt in range(self.MAX_ATTEMPTS):
+            if attempt:
+                stock = await uow.stock.sellable(demand.keys())
             plan = self._allocator.plan(cmd.lines, _node_options(stock, cmd))
             reservation_id = uuid.uuid4()
             try:
@@ -60,10 +62,9 @@ class ReservationService:
             except _HoldLost:
                 continue
 
-            expires_at = await uow.db_now() + self._hold_ttl
-            await uow.reservations.add(
+            expires_at = await uow.reservations.add(
                 reservation_id,
-                expires_at=expires_at,
+                ttl=self._hold_ttl,
                 ship_lat=cmd.ship_lat,
                 ship_lon=cmd.ship_lon,
                 assignments=plan.assignments,
@@ -74,9 +75,15 @@ class ReservationService:
         raise StockContention()
 
     async def _hold(self, uow: UnitOfWork, plan: Plan, ref_id: str) -> None:
+        # Fixed lock order across all transactions rules out deadlocks.
+        holds = sorted(plan.assignments, key=lambda a: (a.sku, a.node_id))
+        if len(holds) == 1:  # a single failed UPDATE changed nothing: no savepoint needed
+            a = holds[0]
+            if not await uow.stock.hold(a.sku, a.node_id, a.qty, ref_id):
+                raise _HoldLost
+            return
         async with uow.savepoint():
-            # Fixed lock order across all transactions rules out deadlocks.
-            for a in sorted(plan.assignments, key=lambda a: (a.sku, a.node_id)):
+            for a in holds:
                 if not await uow.stock.hold(a.sku, a.node_id, a.qty, ref_id):
                     raise _HoldLost
 

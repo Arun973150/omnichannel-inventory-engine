@@ -15,7 +15,13 @@ from app.api.idempotency import (
 from app.api.schemas import CheckoutRequest, ErrorResponse, OrderResponse
 from app.domain.enums import OrderStatus
 from app.domain.errors import DomainError, IdempotencyKeyReused, NotFound
-from app.services.checkout import CheckoutSaga, CheckoutService, OrderView, load_view
+from app.services.checkout import (
+    CheckoutSaga,
+    CheckoutService,
+    OrderView,
+    StartedOrder,
+    load_view,
+)
 
 router = APIRouter(tags=["checkout"])
 log = logging.getLogger("inventory.api")
@@ -63,7 +69,7 @@ async def checkout(
     saga: Annotated[CheckoutSaga, Depends(_saga)],
 ) -> Response:
     fingerprint = request_hash(body)
-    order_id: uuid.UUID | None = None
+    started: StartedOrder | None = None
     async with uow:
         existing = await uow.idempotency.claim(ENDPOINT, idempotency_key, fingerprint)
         if existing is not None and existing.request_hash != fingerprint:
@@ -71,7 +77,7 @@ async def checkout(
         if existing is None:
             try:
                 async with uow.savepoint():
-                    order_id = await service.start(
+                    started = await service.start(
                         uow, body.to_command(), endpoint=ENDPOINT, key=idempotency_key
                     )
             except DomainError as exc:
@@ -84,18 +90,21 @@ async def checkout(
                 return json_response(status, payload)
             await uow.commit()
 
-    if order_id is not None:
+    if started is not None:
         try:
-            await saga.run_new(order_id, body.payment_token)
+            answer = await saga.run_new(started, body.payment_token)
         except Exception:
-            log.exception("checkout %s stopped early; recovery will finish it", order_id)
+            log.exception("checkout %s stopped early; recovery will finish it", started.order_id)
+        else:
+            if answer is not None:  # this call stored the answer: no need to read it back
+                return json_response(*answer)
 
     return await wait_for_answer(
         request.app.state.sessions,
         ENDPOINT,
         idempotency_key,
         timeout_s=request.app.state.settings.checkout_wait_seconds,
-        replayed=order_id is None,
+        replayed=started is None,
     )
 
 

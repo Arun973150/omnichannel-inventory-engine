@@ -4,14 +4,27 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any
 
-from sqlalchemy import ColumnElement, func, insert, select, update
+from sqlalchemy import (
+    ColumnElement,
+    Integer,
+    String,
+    Update,
+    func,
+    insert,
+    literal,
+    null,
+    select,
+    update,
+)
+from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.domain.enums import IdempotencyStatus, LedgerReason, OrderStatus, ReservationStatus
+from app.domain.geo import haversine_km
 from app.domain.models import Assignment
-from app.domain.order_status import ACTIVE, check_transition
+from app.domain.order_status import ACTIVE, IllegalTransition, check_transition
 from app.infra.db.tables import (
     IdempotencyRecord,
     Node,
@@ -55,21 +68,22 @@ class StockRepository:
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
 
-    async def known_skus(self, skus: Collection[str]) -> set[str]:
-        rows = await self._session.scalars(select(Sku.sku).where(Sku.sku.in_(skus)))
-        return set(rows)
-
-    async def prices(self, skus: Collection[str]) -> dict[str, int]:
+    async def catalog(self, skus: Collection[str]) -> tuple[set[str], list[SellableStock]]:
+        """Which SKUs exist, and where they can still be sold, in one round trip."""
         rows = await self._session.execute(
-            select(Sku.sku, Sku.price_minor).where(Sku.sku.in_(skus))
+            select(Sku.sku, Stock.node_id, SELLABLE, Node.lat, Node.lon)
+            .select_from(Sku)
+            .outerjoin(Stock, (Stock.sku == Sku.sku) & (SELLABLE > 0))
+            .outerjoin(Node, Node.id == Stock.node_id)
+            .where(Sku.sku.in_(skus))
         )
-        return {sku: price for sku, price in rows}
-
-    async def node_locations(self, node_ids: Collection[str]) -> dict[str, tuple[float, float]]:
-        rows = await self._session.execute(
-            select(Node.id, Node.lat, Node.lon).where(Node.id.in_(node_ids))
-        )
-        return {node_id: (lat, lon) for node_id, lat, lon in rows}
+        known: set[str] = set()
+        stock = []
+        for sku, node_id, available, lat, lon in rows:
+            known.add(sku)
+            if node_id is not None:
+                stock.append(SellableStock(sku, node_id, available, lat, lon))
+        return known, stock
 
     async def sellable(self, skus: Collection[str]) -> list[SellableStock]:
         rows = await self._session.execute(
@@ -96,15 +110,10 @@ class StockRepository:
 
     async def hold(self, sku: str, node_id: str, qty: int, ref_id: str) -> bool:
         """Reserve qty units if still sellable. False means someone else got there first."""
-        result = await self._session.execute(
-            update(Stock)
-            .where(Stock.sku == sku, Stock.node_id == node_id, qty <= SELLABLE)
-            .values(reserved=Stock.reserved + qty)
+        held = update(Stock).where(Stock.sku == sku, Stock.node_id == node_id, qty <= SELLABLE)
+        return await self._apply(
+            held.values(reserved=Stock.reserved + qty), qty, 0, LedgerReason.HOLD, ref_id
         )
-        if result.rowcount != 1:
-            return False
-        await self._record(sku, node_id, qty, 0, LedgerReason.HOLD, ref_id)
-        return True
 
     async def release(
         self, sku: str, node_id: str, qty: int, reason: LedgerReason, ref_id: str
@@ -127,28 +136,50 @@ class StockRepository:
         reason: LedgerReason,
         ref: str,
     ) -> None:
-        result = await self._session.execute(
+        moved = (
             update(Stock)
             .where(Stock.sku == sku, Stock.node_id == node_id, Stock.reserved >= qty)
             .values(reserved=Stock.reserved + d_reserved, sold=Stock.sold + d_sold)
         )
-        if result.rowcount != 1:
+        if not await self._apply(moved, d_reserved, d_sold, reason, ref):
             raise StockInvariantError(f"{reason} of {qty} x {sku}@{node_id} for {ref}")
-        await self._record(sku, node_id, d_reserved, d_sold, reason, ref)
 
-    async def _record(
-        self, sku: str, node_id: str, d_reserved: int, d_sold: int, reason: LedgerReason, ref: str
-    ) -> None:
-        await self._session.execute(
-            insert(StockLedger).values(
-                sku=sku,
-                node_id=node_id,
-                d_reserved=d_reserved,
-                d_sold=d_sold,
-                reason=reason,
-                ref_id=ref,
+    async def _apply(
+        self, change: Update, d_reserved: int, d_sold: int, reason: LedgerReason, ref: str
+    ) -> bool:
+        """Run a conditional counter UPDATE and write its ledger row in one statement.
+
+        WITH moved AS (UPDATE stock ... RETURNING sku, node_id)
+        INSERT INTO stock_ledger SELECT ... FROM moved
+        The ledger row exists exactly when the update matched, and it costs one
+        round trip instead of two.
+        """
+        moved = change.returning(Stock.sku, Stock.node_id).cte("moved")
+        record = (
+            insert(StockLedger)
+            .add_cte(moved)
+            .from_select(
+                ["sku", "node_id", "d_reserved", "d_sold", "reason", "ref_id"],
+                select(
+                    moved.c.sku,
+                    moved.c.node_id,
+                    literal(d_reserved, Integer),
+                    literal(d_sold, Integer),
+                    literal(str(reason), String),
+                    literal(ref, String),
+                ),
             )
+            .returning(StockLedger.id)
         )
+        return await self._session.scalar(record) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class FulfilmentLine:
+    sku: str
+    node_id: str
+    qty: int
+    distance_km: float
 
 
 class ReservationRepository:
@@ -159,28 +190,34 @@ class ReservationRepository:
         self,
         reservation_id: uuid.UUID,
         *,
-        expires_at: datetime,
+        ttl: timedelta,
         ship_lat: float,
         ship_lon: float,
         assignments: Sequence[Assignment],
         explanation: dict[str, Any],
-    ) -> None:
-        self._session.add(
-            Reservation(
+    ) -> datetime:
+        """Insert the reservation and its lines; returns the expiry (database clock)."""
+        expires_at = await self._session.scalar(
+            insert(Reservation)
+            .values(
                 id=reservation_id,
                 status=ReservationStatus.HELD,
-                expires_at=expires_at,
+                expires_at=func.now() + ttl,
                 ship_lat=ship_lat,
                 ship_lon=ship_lon,
                 explanation=explanation,
             )
+            .returning(Reservation.expires_at)
         )
-        await self._session.flush()
-        self._session.add_all(
-            ReservationLine(reservation_id=reservation_id, sku=a.sku, node_id=a.node_id, qty=a.qty)
-            for a in assignments
+        await self._session.execute(
+            insert(ReservationLine),
+            [
+                {"reservation_id": reservation_id, "sku": a.sku, "node_id": a.node_id, "qty": a.qty}
+                for a in assignments
+            ],
         )
-        await self._session.flush()
+        assert expires_at is not None
+        return expires_at
 
     async def get(self, reservation_id: uuid.UUID) -> Reservation | None:
         return await self._session.scalar(
@@ -190,7 +227,7 @@ class ReservationRepository:
             .execution_options(populate_existing=True)
         )
 
-    async def start_checkout(self, reservation_id: uuid.UUID) -> Reservation | None:
+    async def start_checkout(self, reservation_id: uuid.UUID) -> bool:
         """HELD and unexpired -> CHECKING_OUT in one statement.
 
         From then on the expiry sweeper ignores it, so a slow or unknown payment
@@ -207,7 +244,43 @@ class ReservationRepository:
             .values(status=ReservationStatus.CHECKING_OUT)
             .returning(Reservation.id)
         )
-        return None if started is None else await self.get(reservation_id)
+        return started is not None
+
+    async def exists(self, reservation_id: uuid.UUID) -> bool:
+        found = await self._session.scalar(
+            select(Reservation.id).where(Reservation.id == reservation_id)
+        )
+        return found is not None
+
+    async def amount_minor(self, reservation_id: uuid.UUID) -> int:
+        total = await self._session.scalar(
+            select(func.sum(ReservationLine.qty * Sku.price_minor))
+            .join(Sku, Sku.sku == ReservationLine.sku)
+            .where(ReservationLine.reservation_id == reservation_id)
+        )
+        return int(total or 0)
+
+    async def fulfilment_lines(self, reservation_id: uuid.UUID) -> list[FulfilmentLine]:
+        """The pinned holds with each node's distance to the address, in lock order."""
+        rows = await self._session.execute(
+            select(
+                ReservationLine.sku,
+                ReservationLine.node_id,
+                ReservationLine.qty,
+                Reservation.ship_lat,
+                Reservation.ship_lon,
+                Node.lat,
+                Node.lon,
+            )
+            .join(Reservation, Reservation.id == ReservationLine.reservation_id)
+            .join(Node, Node.id == ReservationLine.node_id)
+            .where(ReservationLine.reservation_id == reservation_id)
+            .order_by(ReservationLine.sku, ReservationLine.node_id)
+        )
+        return [
+            FulfilmentLine(sku, node_id, qty, haversine_km(ship_lat, ship_lon, lat, lon))
+            for sku, node_id, qty, ship_lat, ship_lon, lat, lon in rows
+        ]
 
     async def lock_expired(self, limit: int) -> list[Reservation]:
         """Lock HELD reservations past their expiry (by database time).
@@ -276,9 +349,12 @@ class IdempotencyRepository:
             .values(order_id=order_id)
         )
 
-    async def answer_for_order(self, order_id: uuid.UUID, *, status_code: int, body: str) -> None:
-        """Store the first answer for this order; later states never overwrite it."""
-        await self._session.execute(
+    async def answer_for_order(self, order_id: uuid.UUID, *, status_code: int, body: str) -> bool:
+        """Store the first answer for this order; later states never overwrite it.
+
+        True if this call stored it (so the caller may return it directly).
+        """
+        result = await self._session.execute(
             update(IdempotencyRecord)
             .where(
                 IdempotencyRecord.order_id == order_id,
@@ -286,6 +362,7 @@ class IdempotencyRepository:
             )
             .values(status=IdempotencyStatus.DONE, response_code=status_code, response_body=body)
         )
+        return result.rowcount > 0  # type: ignore[attr-defined]
 
     async def complete(
         self,
@@ -330,8 +407,10 @@ class OrderRepository:
         owner: str,
         lease: timedelta,
     ) -> None:
-        self._session.add(
-            Order(
+        """Insert the order and its first event in one statement."""
+        created = (
+            insert(Order)
+            .values(
                 id=order_id,
                 reservation_id=reservation_id,
                 status=OrderStatus.PAYMENT_PENDING,
@@ -340,10 +419,17 @@ class OrderRepository:
                 lease_until=func.now() + lease,
                 attempts=1,
             )
+            .returning(Order.id)
+            .cte("created")
         )
-        await self._session.flush()
-        self._session.add(OrderEvent(order_id=order_id, to_status=OrderStatus.PAYMENT_PENDING))
-        await self._session.flush()
+        await self._session.execute(
+            insert(OrderEvent)
+            .add_cte(created)
+            .from_select(
+                ["order_id", "to_status"],
+                select(created.c.id, literal(str(OrderStatus.PAYMENT_PENDING), String)),
+            )
+        )
 
     async def get(self, order_id: uuid.UUID) -> Order | None:
         return await self._session.scalar(
@@ -362,17 +448,35 @@ class OrderRepository:
     async def transition(
         self, order: Order, target: OrderStatus, detail: dict[str, Any] | None = None
     ) -> None:
-        """Move a locked order to `target`, recording the event. Illegal moves raise."""
+        """Move a locked order to `target` and record the event, in one statement.
+
+        Illegal moves raise before touching the database. The UPDATE is still
+        guarded by the current status, so a stale caller changes nothing.
+        """
         check_transition(order.status, target)
-        await self._session.execute(
+        moved = (
             update(Order)
             .where(Order.id == order.id, Order.status == order.status)
             .values(status=target, updated_at=func.now())
+            .returning(Order.id)
+            .cte("moved")
         )
-        self._session.add(
-            OrderEvent(order_id=order.id, from_status=order.status, to_status=target, detail=detail)
+        recorded = await self._session.scalar(
+            insert(OrderEvent)
+            .add_cte(moved)
+            .from_select(
+                ["order_id", "from_status", "to_status", "detail"],
+                select(
+                    moved.c.id,
+                    literal(str(order.status), String),
+                    literal(str(target), String),
+                    literal(detail, JSONB) if detail is not None else null(),
+                ),
+            )
+            .returning(OrderEvent.id)
         )
-        await self._session.flush()
+        if recorded is None:
+            raise IllegalTransition(f"order {order.id} is no longer {order.status}")
         order.status = target
 
     async def claim_lease(self, order_id: uuid.UUID, owner: str, lease: timedelta) -> bool:
@@ -419,16 +523,27 @@ class OrderRepository:
         )
         return age.total_seconds() if age is not None else 0.0
 
-    async def add_shipment(
-        self, order_id: uuid.UUID, node_id: str, distance_km: float, lines: Mapping[str, int]
-    ) -> None:
-        shipment = Shipment(order_id=order_id, node_id=node_id, distance_km=distance_km)
-        self._session.add(shipment)
-        await self._session.flush()
-        self._session.add_all(
-            ShipmentLine(shipment_id=shipment.id, sku=sku, qty=qty) for sku, qty in lines.items()
+    async def add_shipments(self, order_id: uuid.UUID, shipments: Sequence[ShipmentRow]) -> None:
+        """All shipments in one INSERT, all their lines in a second."""
+        ids = await self._session.execute(
+            insert(Shipment)
+            .values(
+                [
+                    {"order_id": order_id, "node_id": s.node_id, "distance_km": s.distance_km}
+                    for s in shipments
+                ]
+            )
+            .returning(Shipment.node_id, Shipment.id)
         )
-        await self._session.flush()
+        shipment_id = dict(ids.all())
+        await self._session.execute(
+            insert(ShipmentLine),
+            [
+                {"shipment_id": shipment_id[s.node_id], "sku": sku, "qty": qty}
+                for s in shipments
+                for sku, qty in s.lines.items()
+            ],
+        )
 
     async def shipments(self, order_id: uuid.UUID) -> list[ShipmentRow]:
         rows = await self._session.execute(
