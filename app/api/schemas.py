@@ -97,6 +97,12 @@ class ShardRequest(BaseModel):
     count: int = Field(ge=1, le=64)
 
 
+class ShardsOut(BaseModel):
+    sku: str
+    node: str
+    shards: int
+
+
 class ErrorResponse(BaseModel):
     error: str
     message: str

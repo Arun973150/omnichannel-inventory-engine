@@ -40,7 +40,11 @@ async def free_units(engine: AsyncEngine, sku: str = "A") -> tuple[int, list[int
 
 
 async def shard_stock(client: AsyncClient, count: int, sku: str = "A", node: str = "W1") -> int:
-    response = await client.put(f"/inventory/{sku}/{node}/shards", json={"count": count})
+    response = await client.put(
+        f"/inventory/{sku}/{node}/shards",
+        json={"count": count},
+        headers={"Idempotency-Key": f"shard-{sku}-{node}-{count}"},
+    )
     return response.status_code
 
 
@@ -49,17 +53,37 @@ async def test_sharding_spreads_free_units_and_keeps_totals(
 ) -> None:
     await seed(clean_engine, {"W1": 10}, [("A", "W1", 100, 10)])  # 90 sellable
 
-    assert await shard_stock(replicas[0], 4) == 204
+    assert await shard_stock(replicas[0], 4) == 200
 
     # 90% of the 90 free units go to the shards, the rest stays on the row.
     assert await free_units(clean_engine) == (10, [20, 20, 20, 20])
     (level,) = (await replicas[1].get("/inventory/A")).json()
     assert (level["sellable"], level["reserved"], level["shards"]) == (90, 0, 4)
     # Idempotent, never shrinks, and unknown rows are a 404.
-    assert await shard_stock(replicas[1], 2) == 204
+    assert await shard_stock(replicas[1], 2) == 200
     assert len((await free_units(clean_engine))[1]) == 4
     assert await shard_stock(replicas[0], 4, node="W9") == 404
     await assert_ledger_matches_counters(clean_engine)
+
+
+async def test_manual_sharding_is_an_idempotent_write(
+    replicas: list[AsyncClient], clean_engine: AsyncEngine
+) -> None:
+    await seed(clean_engine, {"W1": 10}, [("A", "W1", 100, 10)])
+    path = "/inventory/A/W1/shards"
+
+    missing = await replicas[0].put(path, json={"count": 4})
+    first = await replicas[0].put(path, json={"count": 4}, headers={"Idempotency-Key": "s-1"})
+    again = await replicas[1].put(path, json={"count": 4}, headers={"Idempotency-Key": "s-1"})
+    other = await replicas[1].put(path, json={"count": 8}, headers={"Idempotency-Key": "s-1"})
+
+    assert missing.status_code == 422
+    assert first.status_code == again.status_code == 200
+    assert first.content == again.content
+    assert again.headers["Idempotent-Replayed"] == "true"
+    assert other.status_code == 422
+    assert other.json()["error"] == "IDEMPOTENCY_KEY_REUSED"
+    assert len((await free_units(clean_engine))[1]) == 4
 
 
 async def test_last_units_race_on_a_sharded_row_never_oversells(
