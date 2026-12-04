@@ -2,9 +2,10 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.domain.models import CartLine, Plan
+from app.services.checkout import CheckoutCommand, OrderView
 from app.services.reservations import ReservationResult, ReserveCommand
 
 
@@ -91,3 +92,47 @@ class ErrorResponse(BaseModel):
     error: str
     message: str
     details: dict[str, Any] = Field(default_factory=dict)
+
+
+class CheckoutRequest(BaseModel):
+    """Check out an existing reservation, or reserve and check out in one call."""
+
+    reservation_id: uuid.UUID | None = None
+    lines: list[LineIn] | None = Field(default=None, min_length=1, max_length=100)
+    ship_to: ShipTo | None = None
+    payment_token: str | None = Field(default=None, max_length=64)
+
+    @model_validator(mode="after")
+    def _one_source(self) -> "CheckoutRequest":
+        if (self.reservation_id is None) == (self.lines is None):
+            raise ValueError("give exactly one of reservation_id or lines")
+        if self.lines is not None and self.ship_to is None:
+            raise ValueError("ship_to is required with lines")
+        return self
+
+    def to_command(self) -> CheckoutCommand:
+        reserve = None
+        if self.lines is not None and self.ship_to is not None:
+            reserve = ReservationRequest(lines=self.lines, ship_to=self.ship_to).to_command()
+        return CheckoutCommand(self.reservation_id, reserve, self.payment_token)
+
+
+class OrderResponse(BaseModel):
+    order_id: uuid.UUID
+    reservation_id: uuid.UUID
+    status: str
+    amount_minor: int
+    shipments: list[ShipmentOut]
+
+    @classmethod
+    def of(cls, view: OrderView) -> "OrderResponse":
+        return cls(
+            order_id=view.order_id,
+            reservation_id=view.reservation_id,
+            status=view.status,
+            amount_minor=view.amount_minor,
+            shipments=[
+                ShipmentOut(node=s.node_id, distance_km=s.distance_km, lines=dict(s.lines))
+                for s in view.shipments
+            ],
+        )
