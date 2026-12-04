@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 600" width="1000" height="600" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <style>
+    .box { fill: #ffffff; stroke: #262626; stroke-width: 1.4; }
+    .row { fill: #f4f4f4; stroke: #bdbdbd; stroke-width: 1; }
+    .chip { fill: #f4f4f4; stroke: #9e9e9e; stroke-width: 1; }
+    .dash { fill: #ffffff; stroke: #262626; stroke-width: 1.4; stroke-dasharray: 6 4; }
+    .wire { fill: none; stroke: #262626; stroke-width: 1.4; }
+    .h { font-size: 14px; font-weight: 700; fill: #1a1a1a; }
+    .t { font-size: 12.5px; fill: #1a1a1a; }
+    .s { font-size: 11.5px; fill: #555555; }
+    .m { font-family: Consolas, Menlo, monospace; font-size: 11.5px; fill: #1a1a1a; }
+    .mb { font-family: Consolas, Menlo, monospace; font-size: 12px; font-weight: 700; fill: #1a1a1a; }
+    .accent { font-size: 11.5px; fill: #9a3412; font-weight: 600; }
+    .c { text-anchor: middle; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#262626"/>
+    </marker>
+  </defs>
+
+  <!-- clients and load balancer -->
+  <rect class="box" x="300" y="12" width="400" height="44" rx="8"/>
+  <text class="h c" x="500" y="39">Clients · web · mobile · 200 stores</text>
+  <line class="wire" x1="500" y1="56" x2="500" y2="94" marker-end="url(#arrow)"/>
+  <text class="s" x="512" y="80">Idempotency-Key on every write · retry 5xx with the same key</text>
+
+  <rect class="box" x="300" y="94" width="400" height="50" rx="8"/>
+  <text class="h c" x="500" y="116">nginx · load balancer :8090</text>
+  <text class="s c" x="500" y="134">re-sends a request only if it could not connect</text>
+
+  <path class="wire" d="M500,144 V166 H274 V190" marker-end="url(#arrow)"/>
+  <path class="wire" d="M500,166 H644 V190" marker-end="url(#arrow)"/>
+
+  <!-- replica 1, drawn in full -->
+  <rect class="box" x="24" y="190" width="500" height="232" rx="10"/>
+  <text class="h" x="40" y="214">Replica app1 <tspan class="s" font-weight="400">· FastAPI, 2 processes</tspan></text>
+
+  <rect class="row" x="40" y="228" width="468" height="30" rx="5"/>
+  <text class="mb" x="52" y="248">api</text>
+  <text class="t" x="150" y="248">routes · Idempotency-Key · errors → HTTP status</text>
+
+  <rect class="row" x="40" y="264" width="468" height="30" rx="5"/>
+  <text class="mb" x="52" y="284">services</text>
+  <text class="t" x="150" y="284">reserve · checkout saga · hold expiry</text>
+
+  <rect class="row" x="40" y="300" width="468" height="30" rx="5"/>
+  <text class="mb" x="52" y="320">allocation</text>
+  <text class="t" x="150" y="320">branch-and-bound set cover (greedy = baseline)</text>
+
+  <rect class="row" x="40" y="336" width="468" height="30" rx="5"/>
+  <text class="mb" x="52" y="356">workers</text>
+  <text class="t" x="150" y="356">expiry · saga recovery · hot-SKU sharding (each 1 s)</text>
+
+  <rect class="row" x="40" y="372" width="468" height="30" rx="5"/>
+  <text class="mb" x="52" y="392">infra</text>
+  <text class="t" x="150" y="392">SQLAlchemy repositories · unit of work</text>
+
+  <!-- replica 2 -->
+  <rect class="box" x="544" y="190" width="200" height="232" rx="10"/>
+  <text class="h" x="560" y="214">Replica app2</text>
+  <text class="t c" x="644" y="252">same code, same workers</text>
+  <text class="t c" x="644" y="280">stateless: shares nothing</text>
+  <text class="t c" x="644" y="298">but Postgres</text>
+  <text class="t c" x="644" y="326">any replica can finish</text>
+  <text class="t c" x="644" y="344">any request or saga</text>
+  <text class="s c" x="644" y="380">kill -9 either one:</text>
+  <text class="s c" x="644" y="397">the other carries on</text>
+
+  <!-- payment provider -->
+  <line class="wire" x1="744" y1="310" x2="790" y2="310" marker-end="url(#arrow)"/>
+  <text class="s c" x="767" y="302">HTTP</text>
+  <rect class="box" x="790" y="236" width="190" height="148" rx="10"/>
+  <text class="h c" x="885" y="260">Payment provider</text>
+  <text class="s c" x="885" y="277">mock, in harness/</text>
+  <text class="t c" x="885" y="302">idempotent by key</text>
+  <text class="t c" x="885" y="320">charge · lookup · void</text>
+  <text class="t c" x="885" y="338">15 % decline · 5 % timeout</text>
+  <text class="s c" x="885" y="364">called by both replicas</text>
+
+  <!-- database -->
+  <path class="wire" d="M274,422 V470" marker-end="url(#arrow)"/>
+  <path class="wire" d="M644,422 V470" marker-end="url(#arrow)"/>
+  <text class="s" x="288" y="451">short transactions · conditional UPDATE · SKIP LOCKED</text>
+
+  <rect class="box" x="24" y="470" width="740" height="112" rx="10"/>
+  <text class="h" x="40" y="494">Postgres 16 <tspan class="s" font-weight="400">· the single source of truth</tspan></text>
+  <rect class="chip" x="40" y="506" width="150" height="28" rx="5"/>
+  <text class="m c" x="115" y="525">stock · stock_shards</text>
+  <rect class="chip" x="198" y="506" width="97" height="28" rx="5"/>
+  <text class="m c" x="246.5" y="525">stock_ledger</text>
+  <rect class="chip" x="303" y="506" width="97" height="28" rx="5"/>
+  <text class="m c" x="351.5" y="525">reservations</text>
+  <rect class="chip" x="408" y="506" width="104" height="28" rx="5"/>
+  <text class="m c" x="460" y="525">orders (saga)</text>
+  <rect class="chip" x="520" y="506" width="77" height="28" rx="5"/>
+  <text class="m c" x="558.5" y="525">shipments</text>
+  <rect class="chip" x="605" y="506" width="124" height="28" rx="5"/>
+  <text class="m c" x="667" y="525">idempotency_keys</text>
+  <text class="accent" x="40" y="562">CHECK reserved + sold + allotted ≤ on_hand − safety_stock  →  no oversell, even from a buggy code path</text>
+
+  <!-- harness -->
+  <rect class="dash" x="790" y="470" width="190" height="112" rx="10"/>
+  <text class="h c" x="885" y="494">harness/</text>
+  <text class="s c" x="885" y="510">outside the app</text>
+  <text class="t c" x="885" y="532">datagen · load · chaos</text>
+  <text class="t c" x="885" y="550">invariants · benchmarks</text>
+  <text class="s c" x="885" y="572">drives nginx, kills replicas</text>
+</svg>

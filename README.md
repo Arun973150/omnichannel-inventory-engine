@@ -130,7 +130,7 @@ Python-CPU-bound there; the invariants are the point.
 | | Result |
 |---|---|
 | Checkouts | 477 confirmed, 76 declined, 38 failed after an unknown payment, the rest 409 (5,000 orders chase 1,142 sellable units) |
-| Contention | 5 Ã— `409 STOCK_CONTENTION` after 3 re-plans; 168 client retries after a killed replica, all with the same key |
+| Contention | 5 × `409 STOCK_CONTENTION` after 3 re-plans; 168 client retries after a killed replica, all with the same key |
 | Replays | 500 checked, 0 differed |
 | Invariants | all 10 pass: no oversell, ledger = counters, `reserved = 0`, sold = shipped = 1,040 units, captured = confirmed = 477, 8 late charges refused by the void fence |
 | Throughput | 48 req/s, checkout p50 2.3 s, p95 15 s (queueing at 200 in flight on 2 CPU-bound replicas) |
@@ -139,22 +139,22 @@ Python-CPU-bound there; the invariants are the point.
 
 | | Split orders | Shipments per order | Proved optimal | Latency |
 |---|---|---|---|---|
-| Greedy, nearest node per line | 98.7 % | 3.71 | â€“ | â€“ |
+| Greedy, nearest node per line | 98.7 % | 3.71 | – | – |
 | Branch and bound (ours) | **57.6 %** | **1.59** | 99.5 % | p50 1.5 ms, p95 18 ms |
 
 Ours ships from farther nodes on average (833 vs 410 km): one parcel from a
 distant warehouse beats four from nearby stores under the objective in
-[DESIGN Â§7](docs/DESIGN.md#7-allocation).
+[DESIGN §6](docs/DESIGN.md#6-allocation).
 
 **Hot-SKU sharding** (`bench_hot_sku --shards 8`, one SKU at one node)
 
 | Level | One row | 8 shards | Gain |
 |---|---|---|---|
-| Reserve transaction against Postgres | 62 holds/s | 123 holds/s | **1.98Ã—** |
-| End to end through nginx and 2 replicas | 50 holds/s | 66 holds/s | **1.33Ã—** |
+| Reserve transaction against Postgres | 62 holds/s | 123 holds/s | **1.98×** |
+| End to end through nginx and 2 replicas | 50 holds/s | 66 holds/s | **1.33×** |
 
 0 deadlocks, 0 failed requests and all stock invariants held in every run.
-Details in [DESIGN Â§7b](docs/DESIGN.md#7b-hot-sku-benchmark).
+Design in [DESIGN §7](docs/DESIGN.md#7-hot-sku-sharding-level-3).
 
 ## Known limits
 
