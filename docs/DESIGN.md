@@ -63,4 +63,4 @@ One row is one lock, so all buyers of a hot product queue behind it. A worker sp
 
 ## 9. Deliberately left out
 
-Auth, multi-currency, splitting one line across parcels, returns and restocking APIs (the harness seeds stock); database failover, metrics and tracing (one Postgres is a single point of failure). **No message broker:** Postgres leases and `SKIP LOCKED` already resume idempotent steps at least once, with one less moving part.
+Auth, multi-currency, backorders (a cart is reserved whole or refused), returns and restocking APIs (the harness seeds stock); database failover, metrics and tracing (one Postgres is a single point of failure). **No message broker:** Postgres leases and `SKIP LOCKED` already resume idempotent steps at least once, with one less moving part.
