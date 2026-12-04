@@ -20,10 +20,24 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 import httpx
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import create_async_engine
 
-from harness.common import API_URL, random_address
+from harness.common import API_URL, DATABASE_URL, random_address
 
 RETRYABLE = {502, 503, 504}
+
+
+async def created_rows(database_url: str) -> tuple[int, int]:
+    """Orders and reservations that exist; a replay must not add any."""
+    engine = create_async_engine(database_url)
+    try:
+        async with engine.connect() as conn:
+            orders = await conn.scalar(text("SELECT count(*) FROM orders"))
+            holds = await conn.scalar(text("SELECT count(*) FROM reservations"))
+    finally:
+        await engine.dispose()
+    return orders, holds
 
 
 @dataclass
@@ -117,6 +131,7 @@ async def main(args: argparse.Namespace) -> dict:
         finished = [c for c in done if c.status > 0]
         sample = rng.sample(finished, min(args.replays, len(finished)))
         replay_mismatch = 0
+        before = await created_rows(args.database_url)
         for original in sample:
             again = await send(client, Call(original.key, original.path, original.payload))
             if (again.status, again.content) != (original.status, original.content):
@@ -125,6 +140,7 @@ async def main(args: argparse.Namespace) -> dict:
                     f"replay differs for {original.key}: {original.status} -> {again.status}",
                     file=sys.stderr,
                 )
+        after = await created_rows(args.database_url)
 
     report: dict = {
         "elapsed_s": round(elapsed, 1),
@@ -153,7 +169,12 @@ async def main(args: argparse.Namespace) -> dict:
                 "max": round(max(latencies, default=0), 1),
             },
         }
-    report["replays"] = {"checked": len(sample), "mismatched": replay_mismatch}
+    report["replays"] = {
+        "checked": len(sample),
+        "mismatched": replay_mismatch,
+        "new_orders": after[0] - before[0],
+        "new_reservations": after[1] - before[1],
+    }
     report["gave_up"] = sum(c.status == -1 for c in done)
     return report
 
@@ -161,6 +182,7 @@ async def main(args: argparse.Namespace) -> dict:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--api", default=API_URL)
+    parser.add_argument("--database-url", default=DATABASE_URL)
     parser.add_argument("--orders", type=int, default=5000)
     parser.add_argument("--concurrency", type=int, default=200)
     parser.add_argument("--abandon-rate", type=float, default=0.1)
@@ -168,4 +190,6 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=1)
     result = asyncio.run(main(parser.parse_args()))
     print(json.dumps(result, indent=2))
-    raise SystemExit(1 if result["replays"]["mismatched"] or result["gave_up"] else 0)
+    replays = result["replays"]
+    broken = replays["mismatched"] or replays["new_orders"] or replays["new_reservations"]
+    raise SystemExit(1 if broken or result["gave_up"] else 0)
