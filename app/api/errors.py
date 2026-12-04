@@ -42,16 +42,39 @@ async def _handle(_: Request, exc: Exception) -> JSONResponse:
 # Postgres aborted the transaction to break a deadlock or a serialization
 # conflict. Nothing was written, so the same request may simply be sent again.
 TRANSIENT_SQLSTATES = {"40P01", "40001"}
+# The database is restarting or the connection dropped (08 connection
+# exception, 57P operator intervention). A transaction cut off here either
+# committed with its idempotency key or not at all, so a retry is safe too.
+UNAVAILABLE_SQLSTATE_PREFIXES = ("08", "57P")
+
+
+def _database_unavailable(exc: DBAPIError) -> bool:
+    if exc.connection_invalidated:
+        return True
+    cause: BaseException | None = exc.orig
+    while cause is not None:
+        if isinstance(cause, OSError):
+            return True
+        if str(getattr(cause, "sqlstate", "") or "").startswith(UNAVAILABLE_SQLSTATE_PREFIXES):
+            return True
+        cause = cause.__cause__
+    return False
 
 
 async def _handle_db_error(_: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, DBAPIError)
-    if getattr(exc.orig, "sqlstate", None) not in TRANSIENT_SQLSTATES:
+    if getattr(exc.orig, "sqlstate", None) in TRANSIENT_SQLSTATES:
+        body = ErrorResponse(
+            error="TRANSIENT_CONFLICT",
+            message="the database aborted this request to resolve a conflict; retry it",
+        )
+    elif _database_unavailable(exc):
+        body = ErrorResponse(
+            error="DATABASE_UNAVAILABLE",
+            message="the database is unreachable or restarting; retry with the same key",
+        )
+    else:
         raise exc
-    body = ErrorResponse(
-        error="TRANSIENT_CONFLICT",
-        message="the database aborted this request to resolve a conflict; retry it",
-    )
     return JSONResponse(body.model_dump(), status_code=503, headers={"Retry-After": "1"})
 
 
