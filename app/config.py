@@ -18,6 +18,8 @@ class Settings:
     unknown_grace_seconds: float = 10.0
     saga_retry_seconds: float = 2.0
     checkout_wait_seconds: float = 5.0
+    hot_sku_shards: int = 0
+    hot_sku_holds_per_second: float = 20.0
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -36,4 +38,6 @@ class Settings:
             unknown_grace_seconds=float(env("UNKNOWN_GRACE_SECONDS", "10")),
             saga_retry_seconds=float(env("SAGA_RETRY_SECONDS", "2")),
             checkout_wait_seconds=float(env("CHECKOUT_WAIT_SECONDS", "5")),
+            hot_sku_shards=int(env("HOT_SKU_SHARDS", "0")),
+            hot_sku_holds_per_second=float(env("HOT_SKU_HOLDS_PER_SECOND", "20")),
         )

@@ -20,6 +20,7 @@ from sqlalchemy import (
     ForeignKeyConstraint,
     Index,
     MetaData,
+    SmallInteger,
     String,
     Text,
     UniqueConstraint,
@@ -94,7 +95,11 @@ class Sku(Base):
 
 
 class Stock(Base):
-    """One row per (sku, node). Only atomic conditional UPDATEs may change it."""
+    """One row per (sku, node). Only atomic conditional UPDATEs may change it.
+
+    `allotted` is the part of the sellable pool handed to this row's shards
+    (see StockShard); the row itself only sells what is left after that.
+    """
 
     __tablename__ = "stock"
     __table_args__ = (
@@ -102,9 +107,10 @@ class Stock(Base):
         CheckConstraint("safety_stock >= 0", name="safety_non_negative"),
         CheckConstraint("reserved >= 0", name="reserved_non_negative"),
         CheckConstraint("sold >= 0", name="sold_non_negative"),
+        CheckConstraint("allotted >= 0", name="allotted_non_negative"),
         # Online demand can never consume safety stock, so it can never oversell.
         CheckConstraint(
-            "reserved + sold <= GREATEST(on_hand - safety_stock, 0)",
+            "reserved + sold + allotted <= GREATEST(on_hand - safety_stock, 0)",
             name="no_oversell",
         ),
     )
@@ -113,6 +119,35 @@ class Stock(Base):
     node_id: Mapped[str] = mapped_column(ForeignKey("nodes.id"), primary_key=True)
     on_hand: Mapped[int]
     safety_stock: Mapped[int] = mapped_column(default=0, server_default="0")
+    reserved: Mapped[int] = mapped_column(default=0, server_default="0")
+    sold: Mapped[int] = mapped_column(default=0, server_default="0")
+    allotted: Mapped[int] = mapped_column(default=0, server_default="0")
+
+
+class StockShard(Base):
+    """A slice of one hot (sku, node) row, so its buyers stop queueing on one lock.
+
+    Each shard sells only units allotted to it, and the parent row counts the
+    sum of allotments against its own cap. The two CHECKs together keep the
+    no-oversell guarantee for the (sku, node) as a whole.
+    """
+
+    __tablename__ = "stock_shards"
+    __table_args__ = (
+        ForeignKeyConstraint(
+            ["sku", "node_id"],
+            ["stock.sku", "stock.node_id"],
+            name="fk_stock_shards_stock",
+        ),
+        CheckConstraint("reserved >= 0", name="reserved_non_negative"),
+        CheckConstraint("sold >= 0", name="sold_non_negative"),
+        CheckConstraint("reserved + sold <= allotted", name="within_allotment"),
+    )
+
+    sku: Mapped[str] = mapped_column(String(64), primary_key=True)
+    node_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    shard: Mapped[int] = mapped_column(SmallInteger, primary_key=True)
+    allotted: Mapped[int] = mapped_column(default=0, server_default="0")
     reserved: Mapped[int] = mapped_column(default=0, server_default="0")
     sold: Mapped[int] = mapped_column(default=0, server_default="0")
 
@@ -133,6 +168,7 @@ class StockLedger(Base):
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     sku: Mapped[str] = mapped_column(String(64))
     node_id: Mapped[str] = mapped_column(String(32))
+    shard: Mapped[int | None] = mapped_column(SmallInteger)
     d_reserved: Mapped[int]
     d_sold: Mapped[int]
     reason: Mapped[LedgerReason] = mapped_column(_enum(LedgerReason, "reason"))
@@ -180,6 +216,8 @@ class ReservationLine(Base):
     sku: Mapped[str] = mapped_column(String(64), primary_key=True)
     node_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     qty: Mapped[int]
+    # Which shard holds the units; NULL means the (sku, node) row itself.
+    shard: Mapped[int | None] = mapped_column(SmallInteger)
 
 
 class Order(Base):

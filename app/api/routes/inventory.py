@@ -1,7 +1,8 @@
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from app.api.deps import Uow
-from app.api.schemas import StockLevelOut
+from app.api.schemas import ShardRequest, StockLevelOut
+from app.domain.errors import NotFound
 
 router = APIRouter(tags=["inventory"])
 
@@ -18,6 +19,17 @@ async def stock_levels(sku: str, uow: Uow) -> list[StockLevelOut]:
             reserved=r.reserved,
             sold=r.sold,
             sellable=r.sellable,
+            shards=r.shards,
         )
         for r in rows
     ]
+
+
+@router.put("/inventory/{sku}/{node_id}/shards", status_code=204)
+async def shard_stock(sku: str, node_id: str, body: ShardRequest, request: Request) -> None:
+    """Split a hot (sku, node) row into shards by hand. Idempotent; never shrinks.
+
+    The sharding worker does the same on its own for rows that take many holds.
+    """
+    if not await request.app.state.sharding.shard(sku, node_id, body.count):
+        raise NotFound(f"no stock row for {sku} at {node_id}")
