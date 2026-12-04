@@ -21,6 +21,7 @@ from sqlalchemy import (
     Index,
     MetaData,
     String,
+    Text,
     UniqueConstraint,
     func,
     text,
@@ -247,7 +248,8 @@ class IdempotencyRecord(Base):
     request_hash: Mapped[str] = mapped_column(String(64))
     status: Mapped[IdempotencyStatus] = mapped_column(_enum(IdempotencyStatus, "status"))
     response_code: Mapped[int | None]
-    response_body: Mapped[dict[str, Any] | None] = mapped_column(JSONB)
+    # Stored as text, not JSONB: JSONB reorders keys, and replays must be byte-identical.
+    response_body: Mapped[str | None] = mapped_column(Text)
     order_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("orders.id"))
     created_at: Mapped[datetime] = _created_at()
     updated_at: Mapped[datetime] = mapped_column(
