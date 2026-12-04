@@ -77,11 +77,10 @@ class ReservationService:
     async def _hold(self, uow: UnitOfWork, plan: Plan, ref_id: str) -> None:
         # Fixed lock order across all transactions rules out deadlocks.
         holds = sorted(plan.assignments, key=lambda a: (a.sku, a.node_id))
-        if len(holds) == 1:  # a single failed UPDATE changed nothing: no savepoint needed
-            a = holds[0]
-            if not await uow.stock.hold(a.sku, a.node_id, a.qty, ref_id):
-                raise _HoldLost
-            return
+        # Always in a savepoint, even for one hold: an UPDATE that waited for a
+        # row and then no longer matched still keeps that row locked. Rolling
+        # back the savepoint drops the lock before we re-plan onto other rows;
+        # keeping it would break the lock order and can deadlock.
         async with uow.savepoint():
             for a in holds:
                 if not await uow.stock.hold(a.sku, a.node_id, a.qty, ref_id):
