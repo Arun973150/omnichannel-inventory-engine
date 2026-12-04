@@ -4,9 +4,13 @@ Run after a load or chaos run. With --settle it first waits until every order
 is final and every abandoned hold has expired, then checks:
 
   conservation       sold + reserved + available + safety == initial units, on every
-                     row, with available never negative
-  no_oversell        reserved + sold <= on_hand - safety_stock on every row
-  ledger_matches     the append-only ledger explains every counter exactly
+                     (sku, node), with available never negative
+  no_oversell        reserved + sold <= on_hand - safety_stock on every (sku, node),
+                     and every shard stays within what it was allotted
+  ledger_matches     the append-only ledger explains every counter exactly, per row
+                     and per shard, and each row's `allotted` matches its shards
+  shipped_from_stock every (sku, node) shipped exactly what it sold: nothing was
+                     allocated to a node that did not hold it
   sagas_finished     no order is left in a non-final state
   no_leaked_holds    reserved == units in still-held reservations (0 once settled)
   sold_equals_shipped units sold == units in shipments == units in consumed holds
@@ -30,6 +34,14 @@ from sqlalchemy.ext.asyncio import AsyncConnection, create_async_engine
 from harness.common import DATABASE_URL, INITIAL_SNAPSHOT, PAYMENTS_URL
 
 ACTIVE = "('PAYMENT_PENDING', 'PAYMENT_UNKNOWN', 'PAID')"
+
+# Per (sku, node): the row plus all of its hot-SKU shards.
+TOTALS = """
+    SELECT s.sku, s.node_id, s.on_hand, s.safety_stock,
+           s.reserved + coalesce(sum(h.reserved), 0) AS reserved,
+           s.sold + coalesce(sum(h.sold), 0) AS sold
+    FROM stock s LEFT JOIN stock_shards h USING (sku, node_id)
+    GROUP BY s.sku, s.node_id"""
 
 
 async def scalar(conn: AsyncConnection, sql: str) -> int:
@@ -55,7 +67,10 @@ async def check(
 
     if initial is not None:
         rows = await conn.execute(
-            text("SELECT sku || '@' || node_id, on_hand, safety_stock, reserved, sold FROM stock")
+            text(
+                "SELECT sku || '@' || node_id, on_hand, safety_stock, reserved, sold "
+                f"FROM ({TOTALS}) t"
+            )
         )
         broken = 0
         for key, on_hand, safety, reserved, sold in rows:
@@ -66,27 +81,49 @@ async def check(
         broken += len(initial)  # rows that vanished
         results["conservation"] = (broken == 0, f"{broken} rows broken")
 
-    bad = await scalar(
+    over = await scalar(
         conn,
-        "SELECT count(*) FROM stock WHERE reserved + sold > GREATEST(on_hand - safety_stock, 0)",
+        f"SELECT count(*) FROM ({TOTALS}) t "
+        "WHERE reserved + sold > GREATEST(on_hand - safety_stock, 0)",
     )
-    results["no_oversell"] = (bad == 0, f"{bad} rows over")
+    over_shards = await scalar(
+        conn, "SELECT count(*) FROM stock_shards WHERE reserved + sold > allotted"
+    )
+    results["no_oversell"] = (
+        over == over_shards == 0,
+        f"{over} (sku, node) over, {over_shards} shards over",
+    )
 
     drift = await scalar(
         conn,
         """
-        SELECT count(*) FROM stock s
-        LEFT JOIN (SELECT sku, node_id, sum(d_reserved) r, sum(d_sold) d
-                   FROM stock_ledger GROUP BY sku, node_id) l
-          ON l.sku = s.sku AND l.node_id = s.node_id
-        WHERE s.reserved <> coalesce(l.r, 0) OR s.sold <> coalesce(l.d, 0)""",
+        SELECT count(*) FROM (
+            SELECT sku, node_id, -1 AS shard, reserved, sold FROM stock
+            UNION ALL SELECT sku, node_id, shard, reserved, sold FROM stock_shards
+        ) c
+        FULL JOIN (
+            SELECT sku, node_id, coalesce(shard, -1) AS shard, sum(d_reserved) r, sum(d_sold) d
+            FROM stock_ledger GROUP BY 1, 2, 3
+        ) l USING (sku, node_id, shard)
+        WHERE coalesce(c.reserved, 0) <> coalesce(l.r, 0)
+           OR coalesce(c.sold, 0) <> coalesce(l.d, 0)""",
     )
-    results["ledger_matches"] = (drift == 0, f"{drift} rows drift")
+    allotment = await scalar(
+        conn,
+        """
+        SELECT count(*) FROM stock s
+        WHERE s.allotted <> (SELECT coalesce(sum(h.allotted), 0) FROM stock_shards h
+                             WHERE h.sku = s.sku AND h.node_id = s.node_id)""",
+    )
+    results["ledger_matches"] = (
+        drift == allotment == 0,
+        f"{drift} rows/shards drift, {allotment} allotments off",
+    )
 
     active = await scalar(conn, f"SELECT count(*) FROM orders WHERE status IN {ACTIVE}")
     results["sagas_finished"] = (active == 0, f"{active} unfinished")
 
-    reserved = await scalar(conn, "SELECT coalesce(sum(reserved), 0) FROM stock")
+    reserved = await scalar(conn, f"SELECT coalesce(sum(reserved), 0) FROM ({TOTALS}) t")
     holding = await scalar(
         conn,
         """
@@ -96,7 +133,7 @@ async def check(
     )
     results["no_leaked_holds"] = (reserved == holding, f"reserved={reserved} held={holding}")
 
-    sold = await scalar(conn, "SELECT coalesce(sum(sold), 0) FROM stock")
+    sold = await scalar(conn, f"SELECT coalesce(sum(sold), 0) FROM ({TOTALS}) t")
     shipped = await scalar(conn, "SELECT coalesce(sum(qty), 0) FROM shipment_lines")
     consumed = await scalar(
         conn,
@@ -106,6 +143,17 @@ async def check(
     )
     ok = sold == shipped == consumed
     results["sold_equals_shipped"] = (ok, f"sold={sold} shipped={shipped} consumed={consumed}")
+
+    mismatched = await scalar(
+        conn,
+        f"""
+        SELECT count(*) FROM ({TOTALS}) t
+        FULL JOIN (SELECT l.sku, s.node_id, sum(l.qty) AS qty
+                   FROM shipment_lines l JOIN shipments s ON s.id = l.shipment_id
+                   GROUP BY l.sku, s.node_id) x USING (sku, node_id)
+        WHERE coalesce(t.sold, 0) <> coalesce(x.qty, 0)""",
+    )
+    results["shipped_from_stock"] = (mismatched == 0, f"{mismatched} (sku, node) mismatched")
 
     twice = await scalar(
         conn,
