@@ -7,6 +7,7 @@ import pytest
 
 from app.domain.enums import ChargeResult, ChargeState
 from app.infra.payment_http import HttpPaymentGateway
+from app.tracing import bind_request_id, unbind_request_id
 
 
 def gateway(handler) -> HttpPaymentGateway:
@@ -73,3 +74,20 @@ async def test_lookup(handler, expected):
 )
 async def test_void(handler, expected):
     assert await gateway(handler).void("k") == expected
+
+
+async def test_the_request_id_is_sent_to_the_provider() -> None:
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("X-Request-ID"))
+        return httpx.Response(200, json={"status": "succeeded"})
+
+    token = bind_request_id("trace-7")
+    try:
+        await gateway(handler).charge("k1", 100, "tok")
+    finally:
+        unbind_request_id(token)
+    await gateway(handler).lookup("k1")
+
+    assert seen == ["trace-7", None]

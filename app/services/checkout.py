@@ -34,6 +34,7 @@ from app.infra.db.repositories import ShipmentRow
 from app.infra.db.tables import Order
 from app.infra.db.uow import UnitOfWork
 from app.services.reservations import ReservationService, ReserveCommand
+from app.tracing import bind_request_id, current_request_id
 
 UowFactory = Callable[[], UnitOfWork]
 
@@ -122,6 +123,7 @@ class CheckoutService:
             amount_minor=amount,
             owner=self._settings.owner,
             lease=self._settings.lease,
+            request_id=current_request_id(),
         )
         await uow.idempotency.attach_order(endpoint, key, order_id)
         return StartedOrder(order_id, amount)
@@ -161,6 +163,10 @@ class CheckoutSaga:
         run = _Run()
         async with self._uow() as uow:
             order = await uow.orders.lock(order_id)
+            if order is not None:
+                # Each resume runs in its own task, so this tags only its own logs.
+                bind_request_id(order.request_id)
+                log.info("resuming order %s from %s", order_id, order.status)
             if order is not None and order.status == OrderStatus.PAYMENT_PENDING:
                 # The owner died mid-charge: we cannot know if the charge was sent.
                 await uow.orders.transition(

@@ -17,6 +17,13 @@ x-app: &app
     # second than the threshold; 0 turns the sharding worker's detection off.
     HOT_SKU_SHARDS: ${HOT_SKU_SHARDS:-8}
     HOT_SKU_HOLDS_PER_SECOND: ${HOT_SKU_HOLDS_PER_SECOND:-20}
+    LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # Each uvicorn worker writes its counters here; /metrics adds them up.
+    PROMETHEUS_MULTIPROC_DIR: /tmp/metrics
+  tmpfs:
+    # Emptied on every start, as prometheus_client expects. Docker remounts it
+    # root-only on a restart unless the mode is given.
+    - /tmp/metrics:mode=1777
   depends_on:
     migrate:
       condition: service_completed_successfully
@@ -106,6 +113,18 @@ services:
         condition: service_healthy
       app2:
         condition: service_healthy
+
+  prometheus:
+    # Optional: docker compose --profile observability up -d, then open :9090.
+    image: prom/prometheus:v3.5.0
+    profiles: [observability]
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - app1
+      - app2
 
 volumes:
   pgdata:

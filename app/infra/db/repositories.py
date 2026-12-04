@@ -1,3 +1,4 @@
+import logging
 import uuid
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -43,6 +44,8 @@ from app.infra.db.tables import (
     StockLedger,
     StockShard,
 )
+
+log = logging.getLogger("inventory.saga")
 
 # Units the (sku, node) row itself may still sell; its shards sell `allotted`.
 SELLABLE: ColumnElement[int] = (
@@ -744,6 +747,7 @@ class OrderRepository:
         amount_minor: int,
         owner: str,
         lease: timedelta,
+        request_id: str | None = None,
     ) -> None:
         """Insert the order and its first event in one statement."""
         created = (
@@ -756,6 +760,7 @@ class OrderRepository:
                 lease_owner=owner,
                 lease_until=func.now() + lease,
                 attempts=1,
+                request_id=request_id,
             )
             .returning(Order.id)
             .cte("created")
@@ -815,6 +820,7 @@ class OrderRepository:
         )
         if recorded is None:
             raise IllegalTransition(f"order {order.id} is no longer {order.status}")
+        log.info("order %s %s -> %s", order.id, order.status, target)
         order.status = target
 
     async def claim_lease(self, order_id: uuid.UUID, owner: str, lease: timedelta) -> bool:
@@ -911,6 +917,14 @@ class StockTotals:
     sharded_rows: int
 
 
+@dataclass(frozen=True, slots=True)
+class SystemStats:
+    stock: StockTotals
+    reservations: dict[ReservationStatus, int]
+    orders: dict[OrderStatus, int]
+    holds_overdue: int
+
+
 class StatsRepository:
     """Cluster-wide counts for /stats and /metrics. Read only, takes no locks.
 
@@ -920,6 +934,14 @@ class StatsRepository:
 
     def __init__(self, session: AsyncSession) -> None:
         self._session = session
+
+    async def snapshot(self) -> SystemStats:
+        return SystemStats(
+            stock=await self.stock(),
+            reservations=await self.reservations(),
+            orders=await self.orders(),
+            holds_overdue=await self.holds_overdue(),
+        )
 
     async def stock(self) -> StockTotals:
         def over_shards(column: Any) -> ColumnElement[int]:

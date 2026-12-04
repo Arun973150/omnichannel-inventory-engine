@@ -1,5 +1,7 @@
 """Seed a scarce catalogue: 5 warehouses, 200 stores, 50 SKUs, ~1,200 units.
 
+It also clears the mock payment provider, so a run starts with no charges.
+
 Stock is deliberately thin so that load runs fight over the last units, and
 stores keep safety stock that online orders must never touch.
 
@@ -12,12 +14,20 @@ import json
 import random
 from pathlib import Path
 
+import httpx
 from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from app.domain.enums import NodeKind
 from app.infra.db.tables import Base, Node, Sku, Stock
-from harness.common import CITIES, DATABASE_URL, INITIAL_SNAPSHOT, WAREHOUSE_CITIES, near
+from harness.common import (
+    CITIES,
+    DATABASE_URL,
+    INITIAL_SNAPSHOT,
+    PAYMENTS_URL,
+    WAREHOUSE_CITIES,
+    near,
+)
 
 STORES = 200
 SKUS = 50
@@ -69,6 +79,9 @@ async def main(seed: int) -> list[dict]:
         await conn.execute(insert(Sku), skus)
         await conn.execute(insert(Stock), stock)
     await engine.dispose()
+    # The provider keeps charges across restarts; old ones would fail money_matches.
+    async with httpx.AsyncClient(base_url=PAYMENTS_URL) as client:
+        (await client.post("/admin/reset")).raise_for_status()
     sellable = sum(max(s["on_hand"] - s["safety_stock"], 0) for s in stock)
     print(
         json.dumps(

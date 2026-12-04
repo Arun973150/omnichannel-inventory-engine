@@ -39,7 +39,7 @@
 - **Reserve first, charge second**, so allocation can never fail after money is taken.
 - **What is persisted:** the order row *is* the saga: its status after every step, plus a lease. A step locks the row and acts only from the status it expects, so a repeated step is a no-op. The provider key is the order id, so a repeated charge returns the first result.
 - **Who resumes it:** the creating request holds a 15 s lease. The recovery worker on **every** replica claims orders with an expired lease (`SKIP LOCKED`) and continues from the stored status. An owner that died in PAYMENT_PENDING may or may not have charged, so recovery moves the order to PAYMENT_UNKNOWN and reconciles.
-- **Unknown payment:** stock stays held (the expiry sweeper skips `CHECKING_OUT`) until lookup decides. A void leaves a tombstone, so a charge still in the network can never land later. Each failure undoes exactly what was done: holds go back through the ledger; nothing is allocated before PAID.
+- **Unknown payment:** stock stays held (the sweeper skips `CHECKING_OUT`) until lookup decides; a void leaves a tombstone, so a late charge can never land. Each failure undoes exactly what was done; nothing is allocated before PAID.
 
 ## 6. Allocation
 
@@ -55,12 +55,13 @@ One row is one lock, so all buyers of a hot product queue behind it. A worker sp
 |---|---|
 | Two replicas race for the last unit | The conditional update lets exactly one win; the other gets 409 (tested: 40 racers, 1 unit) |
 | Abandoned cart | Expiry workers release it within ~1 s of `expires_at`, with no API call |
-| Checkout and expiry at the same moment | Both lock the reservation row; the first wins, the other sees the new status |
+| Checkout races expiry | Both lock the reservation row; the first wins, the other sees the new status |
 | `kill -9` at any saga step | Another replica resumes once the lease expires (tested at every crash point) |
 | Retry or double click | Same key → same bytes; concurrent duplicates wait for the one answer |
 | Replica or Postgres restarts | nginx re-sends on connect errors; the API answers 503; clients retry with the same key |
 | Bug in application code | CHECK constraints reject the write; the harness checks the ledger against the counters |
+| What happened? | `/stats`, Prometheus `/metrics`; the order keeps its `X-Request-ID`, so recovery logs under it |
 
 ## 9. Deliberately left out
 
-Auth, multi-currency, backorders (a cart is reserved whole or refused), returns and restocking APIs (the harness seeds stock); database failover, metrics and tracing (one Postgres is a single point of failure). **No message broker:** Postgres leases and `SKIP LOCKED` already resume idempotent steps at least once, with one less moving part.
+Auth, multi-currency, backorders (a cart is reserved whole or refused), returns and restocking APIs, database failover (one Postgres is a single point of failure), OpenTelemetry spans. **No message broker:** leases and `SKIP LOCKED` already resume idempotent steps, with one less moving part.

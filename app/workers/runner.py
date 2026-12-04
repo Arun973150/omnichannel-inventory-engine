@@ -6,6 +6,8 @@ import logging
 import random
 from collections.abc import Awaitable, Callable
 
+from app import metrics
+
 log = logging.getLogger("inventory.workers")
 
 Job = Callable[[], Awaitable[int]]
@@ -39,9 +41,11 @@ class WorkerPool:
             handled = 0
             try:
                 handled = await job()
+                metrics.record_worker(name, handled)
                 if handled:
                     log.info("%s handled %d", name, handled)
             except Exception:
+                metrics.record_worker(name, 0, failed=True)
                 log.exception("%s failed; retrying", name)
             if not handled:
                 await asyncio.sleep(interval_s * random.uniform(0.8, 1.2))

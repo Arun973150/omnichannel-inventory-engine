@@ -60,12 +60,38 @@ mock provider declines 15 % and times out 5 % of charges.
 | GET | `/inventory/{sku}` | Per node: on hand, safety stock, reserved, sold, sellable, shards |
 | PUT | `/inventory/{sku}/{node}/shards` | Split a hot row into shards by hand (the worker also does it). Idempotent |
 | GET | `/stats` | Whole system at a glance: units held and sold, reservations and orders by status, overdue holds |
+| GET | `/metrics` | Prometheus text format (see [Observability](#observability)) |
 | GET | `/healthz`, `/readyz` | Liveness, and readiness (database reachable) |
 
 Errors are `{"error": CODE, "message": ..., "details": {...}}`: 409
 `OUT_OF_STOCK` / `STOCK_CONTENTION` / `RESERVATION_NOT_ACTIVE` /
 `REQUEST_IN_PROGRESS`, 422 `INVALID_REQUEST` / `UNKNOWN_SKU` / `IDEMPOTENCY_KEY_REUSED`, and 503
 `TRANSIENT_CONFLICT` / `DATABASE_UNAVAILABLE` (safe to retry with the same key).
+
+### Observability
+
+- **Request ids.** Every response carries `X-Request-ID` (the client's own, or a
+  new one). It is on every log line, sent to the payment provider, and stored on
+  the order. A replica that resumes another replica's saga logs under the id of
+  the request that started it, so one grep follows an order across replicas:
+
+  ```bash
+  docker compose logs app1 app2 | grep <request-id>
+  ```
+
+- **`GET /stats`**: units held, sold and sellable, reservations and orders by
+  status, holds past expiry. Run it during a chaos test and watch `reserved`
+  fall to 0 after a replica is killed.
+- **`GET /metrics`** (Prometheus): `http_requests_total` and
+  `http_request_duration_seconds` by route template, `payment_calls_total` by
+  outcome, `payment_call_duration_seconds`, `worker_items_total` and
+  `worker_errors_total` per worker, plus the `/stats` numbers as `inventory_*`
+  gauges. Request metrics add up both uvicorn workers of a replica, so scrape
+  each replica (`:8001`, `:8002`). The gauges come from Postgres and are the
+  same on both, so aggregate them with `max()`. `inventory_stats_up` is 0 if
+  the database did not answer.
+- **Prometheus** is optional: `docker compose --profile observability up -d`,
+  then open http://localhost:9090.
 
 ## Tests
 
@@ -180,12 +206,16 @@ Design in [DESIGN §7](docs/DESIGN.md#7-hot-sku-sharding-level-3).
   about a day.
 - **On a laptop, throughput is bound by Python CPU in the replicas,** not the
   database. A reservation makes about 12 round trips, each under a millisecond.
-- No auth, multi-currency, returns or restocking API, metrics or tracing.
+- No auth, multi-currency, returns or restocking API.
+- **Tracing is request ids in logs,** not spans: no OpenTelemetry export yet.
+- **`/stats` and the `inventory_*` gauges count with plain aggregates.** That is
+  cheap at this size; a big shop would keep running counters instead.
 
 ## With another week
 
-1. **Metrics and tracing** (OpenTelemetry, Prometheus): hold latency, lock
-   waits, saga age by state, shard balance. Today the only signal is logs.
+1. **OpenTelemetry spans** on top of the request ids: one trace per checkout
+   across replicas, the provider and Postgres. More metrics: lock waits, saga
+   age by state, shard balance.
 2. **Fewer round trips while the row is locked.** Fold the reservation and line
    inserts into the hold statement, so the lock is held for one round trip
    instead of six. That raises the ceiling of an unsharded row directly.
