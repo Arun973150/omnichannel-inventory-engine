@@ -9,7 +9,10 @@ from app.api.errors import install_error_handlers
 from app.api.routes import health, inventory, reservations
 from app.config import Settings
 from app.infra.db.session import create_engine, create_session_factory
+from app.infra.db.uow import UnitOfWork
+from app.services.expiry import HoldExpiryService
 from app.services.reservations import ReservationService
+from app.workers.runner import WorkerPool
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -27,9 +30,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.reservation_service = ReservationService(
             allocator, timedelta(seconds=resolved.hold_ttl_seconds)
         )
+
+        def uow() -> UnitOfWork:
+            return UnitOfWork(app.state.sessions)
+
+        workers = WorkerPool()
+        if resolved.workers_enabled:
+            expiry = HoldExpiryService()
+            workers.start(
+                "hold-expiry", lambda: expiry.expire_due(uow()), resolved.sweep_interval_seconds
+            )
         try:
             yield
         finally:
+            await workers.stop()
             await engine.dispose()
 
     app = FastAPI(title="Omnichannel Inventory Engine", version="0.1.0", lifespan=lifespan)
