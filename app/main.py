@@ -1,3 +1,4 @@
+import os
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import timedelta
@@ -51,7 +52,8 @@ def create_app(
                 gateway = HttpPaymentGateway(client, resolved.payment_timeout_seconds)
 
             saga_settings = SagaSettings(
-                owner=resolved.instance_id,
+                # One lease owner per process: a replica may run several workers.
+                owner=f"{resolved.instance_id}:{os.getpid()}",
                 lease=timedelta(seconds=resolved.lease_ttl_seconds),
                 unknown_grace=timedelta(seconds=resolved.unknown_grace_seconds),
                 retry_delay=timedelta(seconds=resolved.saga_retry_seconds),
