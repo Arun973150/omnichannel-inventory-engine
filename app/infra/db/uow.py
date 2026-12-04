@@ -9,6 +9,7 @@ from app.infra.db.repositories import (
     IdempotencyRepository,
     OrderRepository,
     ReservationRepository,
+    StatsRepository,
     StockRepository,
 )
 
@@ -25,6 +26,7 @@ class UnitOfWork:
     reservations: ReservationRepository
     idempotency: IdempotencyRepository
     orders: OrderRepository
+    stats: StatsRepository
 
     def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
         self._sessions = sessions
@@ -35,6 +37,7 @@ class UnitOfWork:
         self.reservations = ReservationRepository(self.session)
         self.idempotency = IdempotencyRepository(self.session)
         self.orders = OrderRepository(self.session)
+        self.stats = StatsRepository(self.session)
         return self
 
     async def __aexit__(

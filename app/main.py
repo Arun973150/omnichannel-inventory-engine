@@ -8,7 +8,7 @@ from fastapi import FastAPI
 
 from app.allocation.branch_and_bound import BranchAndBoundAllocator
 from app.api.errors import install_error_handlers
-from app.api.routes import checkout, health, inventory, reservations
+from app.api.routes import checkout, health, inventory, reservations, stats
 from app.config import Settings
 from app.domain.ports import PaymentGateway
 from app.faults import Faults
@@ -102,6 +102,7 @@ def create_app(
     app.include_router(reservations.router)
     app.include_router(checkout.router)
     app.include_router(inventory.router)
+    app.include_router(stats.router)
     return app
 
 
