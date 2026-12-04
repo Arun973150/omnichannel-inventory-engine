@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient, Response
-from sqlalchemy import func, insert, select
+from sqlalchemy import func, insert, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from app.domain.enums import NodeKind, OrderStatus
@@ -79,9 +79,21 @@ async def reserve(
     )
 
 
+# A (sku, node) total is its row plus all of its shards.
+TOTALS = text(
+    """
+    SELECT s.sku, s.node_id, s.on_hand,
+           s.reserved + coalesce(sum(h.reserved), 0) AS reserved,
+           s.sold + coalesce(sum(h.sold), 0) AS sold
+    FROM stock s LEFT JOIN stock_shards h USING (sku, node_id)
+    GROUP BY s.sku, s.node_id
+    """
+)
+
+
 async def counters(engine: AsyncEngine) -> dict[tuple[str, str], dict[str, int]]:
     async with engine.connect() as conn:
-        rows = await conn.execute(select(Stock))
+        rows = await conn.execute(TOTALS)
         return {
             (r.sku, r.node_id): {"on_hand": r.on_hand, "reserved": r.reserved, "sold": r.sold}
             for r in rows
@@ -101,12 +113,39 @@ async def ledger_totals(engine: AsyncEngine) -> dict[tuple[str, str], dict[str, 
         return {(s, n): {"reserved": r, "sold": d} for s, n, r, d in rows}
 
 
+# Rows (and shards, shard -1 = the row) whose counters the ledger does not explain.
+LEDGER_DRIFT = text(
+    """
+    SELECT count(*) FROM (
+        SELECT sku, node_id, -1 AS shard, reserved, sold FROM stock
+        UNION ALL SELECT sku, node_id, shard, reserved, sold FROM stock_shards
+    ) c
+    FULL JOIN (
+        SELECT sku, node_id, coalesce(shard, -1) AS shard, sum(d_reserved) r, sum(d_sold) d
+        FROM stock_ledger GROUP BY 1, 2, 3
+    ) l USING (sku, node_id, shard)
+    WHERE coalesce(c.reserved, 0) <> coalesce(l.r, 0) OR coalesce(c.sold, 0) <> coalesce(l.d, 0)
+    """
+)
+# Rows whose `allotted` is not exactly what their shards were given.
+ALLOTMENT_DRIFT = text(
+    """
+    SELECT count(*) FROM stock s
+    WHERE s.allotted <> (SELECT coalesce(sum(h.allotted), 0) FROM stock_shards h
+                         WHERE h.sku = s.sku AND h.node_id = s.node_id)
+    """
+)
+
+
 async def assert_ledger_matches_counters(engine: AsyncEngine) -> None:
-    """The append-only ledger must explain every counter exactly."""
+    """The append-only ledger must explain every counter exactly, shard by shard."""
     ledger = await ledger_totals(engine)
     for key, row in (await counters(engine)).items():
         expected = ledger.get(key, {"reserved": 0, "sold": 0})
         assert (row["reserved"], row["sold"]) == (expected["reserved"], expected["sold"]), key
+    async with engine.connect() as conn:
+        assert await conn.scalar(LEDGER_DRIFT) == 0
+        assert await conn.scalar(ALLOTMENT_DRIFT) == 0
 
 
 async def reservation_count(engine: AsyncEngine) -> int:
