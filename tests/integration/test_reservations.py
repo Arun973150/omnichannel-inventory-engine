@@ -26,7 +26,15 @@ async def test_hold_moves_units_from_sellable_to_reserved(
     assert body(response)["shipments"] == [{"node": "W1", "distance_km": 10.0, "lines": {"A": 3}}]
     levels = (await replicas[1].get("/inventory/A")).json()
     assert levels == [
-        {"node": "W1", "on_hand": 10, "safety_stock": 0, "reserved": 3, "sold": 0, "sellable": 7}
+        {
+            "node": "W1",
+            "on_hand": 10,
+            "safety_stock": 0,
+            "reserved": 3,
+            "sold": 0,
+            "sellable": 7,
+            "shards": 0,
+        }
     ]
     await assert_ledger_matches_counters(clean_engine)
 

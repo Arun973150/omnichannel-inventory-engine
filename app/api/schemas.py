@@ -86,6 +86,11 @@ class StockLevelOut(BaseModel):
     reserved: int
     sold: int
     sellable: int
+    shards: int
+
+
+class ShardRequest(BaseModel):
+    count: int = Field(ge=1, le=64)
 
 
 class ErrorResponse(BaseModel):
