@@ -73,7 +73,11 @@ async def seed(units: int, shards: int) -> None:
     await engine.dispose()
     if shards:
         async with httpx.AsyncClient(base_url=API_URL, timeout=30) as client:
-            response = await client.put(f"/inventory/{SKU}/{NODE}/shards", json={"count": shards})
+            response = await client.put(
+                f"/inventory/{SKU}/{NODE}/shards",
+                json={"count": shards},
+                headers={"Idempotency-Key": f"bench-shards-{uuid.uuid4()}"},
+            )
             response.raise_for_status()
 
 
