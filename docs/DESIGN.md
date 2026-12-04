@@ -11,41 +11,19 @@
 
 ## 2. Architecture
 
-```
- clients ── Idempotency-Key on every write; retry 5xx with the same key
-    │
- nginx :8090 ── load balancer; re-sends a request only if it could not connect
-    ├──────────────────────────┐
-    ▼                          ▼
-  app1                       app2      identical and stateless; FastAPI, 2 processes each
-  ┌─ inside each replica ─────────────────────────────┐
-  │ api        routes · Idempotency-Key · error → HTTP │
-  │ services   reserve · checkout saga · hold expiry   │── HTTP ──► payments (mock provider)
-  │ allocation branch-and-bound (greedy = baseline)    │           15 % decline, 5 % timeout
-  │ workers    hold-expiry · saga-recovery · hot-SKU   │           (charged / lost / late)
-  │            sharding: every 1 s, on both replicas   │
-  │ infra      SQLAlchemy repositories · unit of work  │
-  └────────────────────────┬───────────────────────────┘
-                           ▼  short transactions; workers claim rows FOR UPDATE SKIP LOCKED
- Postgres 16 ── stock (+ shards) · ledger · reservations · orders (the saga) · shipments ·
-                idempotency_keys; CHECK constraints are the last line of defence
-
- harness/ (outside the app): datagen · load · chaos · invariants · benchmarks · mock_payment
-```
-
-Layers: `api` → `services` → `domain` (pure models, order state machine) ← `infra`; `app/main.py` wires them. Replicas share only Postgres, so any replica can finish any request or saga.
+![Architecture: clients, nginx, two stateless replicas, Postgres, mock payment provider and the harness](architecture.svg)
 
 ## 3. Data model
 
 | Table | Purpose |
 |---|---|
-| `stock(sku, node, on_hand, safety_stock, reserved, sold, allotted)` | `CHECK reserved + sold + allotted <= GREATEST(on_hand - safety_stock, 0)`. `allotted` = units handed to shards |
-| `stock_shards(sku, node, shard, allotted, reserved, sold)` | Slices of a hot row, each `CHECK reserved + sold <= allotted` |
+| `stock` | Per `(sku, node)`: on_hand, safety_stock, reserved, sold, allotted (to shards). `CHECK reserved + sold + allotted ≤ on_hand − safety_stock` |
+| `stock_shards` | Slices of a hot row, each `CHECK reserved + sold ≤ allotted` |
 | `stock_ledger` | Append-only ±reserved / ±sold per move (HOLD, RELEASE, EXPIRE, COMMIT); sums to the counters |
-| `reservations`, `reservation_lines` | The pinned `(sku, node, qty, shard)` plan. HELD → CHECKING_OUT → CONSUMED, or RELEASED / EXPIRED |
-| `orders`, `order_events` | **The persisted saga**: status, lease owner and expiry, attempts; each transition logged |
-| `shipments`, `shipment_lines` | The allocation that was confirmed |
-| `idempotency_keys(endpoint, key)` | Request hash, status code and the exact response bytes |
+| `reservations`, `_lines` | The pinned `(sku, node, qty, shard)` plan; HELD → CHECKING_OUT → CONSUMED, or RELEASED / EXPIRED |
+| `orders`, `order_events` | **The persisted saga**: status, lease owner and expiry, attempts; every transition logged |
+| `shipments`, `_lines` | The allocation that was confirmed |
+| `idempotency_keys` | `(endpoint, key)` → request hash, status code, exact response bytes |
 
 ## 4. Consistency model (chosen on purpose)
 
@@ -56,14 +34,7 @@ Layers: `api` → `services` → `domain` (pure models, order state machine) ←
 
 ## 5. Checkout saga and recovery
 
-```
-PAYMENT_PENDING ──approved──► PAID ──allocate──► CONFIRMED                     201
-   │  └─declined──► PAYMENT_DECLINED, holds released                           402
-   └─timeout, or owner died──► PAYMENT_UNKNOWN (holds kept)                    202
-          lookup: CHARGED ─► PAID      DECLINED ─► PAYMENT_DECLINED
-                  NOT_FOUND after grace ─► void (fence) ─► PAYMENT_FAILED, holds released
-                  provider down ─► stay UNKNOWN, retry later (never guess)
-```
+![Checkout saga states and how an unknown payment is reconciled](saga.svg)
 
 - **Reserve first, charge second**, so allocation can never fail after money is taken.
 - **What is persisted:** the order row *is* the saga: its status after every step, plus a lease. A step locks the row and acts only from the status it expects, so a repeated step is a no-op. The provider key is the order id, so a repeated charge returns the first result.
@@ -72,11 +43,11 @@ PAYMENT_PENDING ──approved──► PAID ──allocate──► CONFIRMED  
 
 ## 6. Allocation
 
-Objective, in order: fewest nodes, then least total distance, then node ids as a deterministic tie-break. **Branch-and-bound set cover** starts from greedy's plan as the incumbent, so it never does worse than greedy; it branches on the most constrained SKU and prunes with a lower bound on extra nodes and distance. **Cost is bounded:** 100k expansions or 50 ms, then the best plan so far is returned with `optimal: false`. `GET /reservations/{id}/explain` shows the objective, search stats, greedy's plan and the nearer nodes skipped, with reasons. On the harness set (1,000 orders, 405 nodes) greedy splits **98.7 %** of orders (3.71 shipments), ours **57.6 %** (1.59); 99.5 % are proved optimal, p95 18 ms.
+Objective: fewest nodes, then least distance, then node ids (deterministic). **Branch-and-bound set cover** starts from greedy's plan, so it is never worse than greedy; it branches on the most constrained SKU and prunes with a lower bound. **Bounded cost:** 100k expansions or 50 ms, then the best plan so far with `optimal: false`. `GET /reservations/{id}/explain` says why each node was chosen. Harness set (1,000 orders): greedy splits **98.7 %** of orders, ours **57.6 %** (1.59 vs 3.71 shipments); 99.5 % proved optimal, p95 18 ms.
 
 ## 7. Hot-SKU sharding (Level 3)
 
-One row is one lock, so all buyers of a hot product at one node queue behind it. A hot row is split into N `stock_shards` (the two CHECKs still prove no oversell for the row). A hold takes a random shard nobody has locked (`SKIP LOCKED`), else waits on one; lock order stays `(sku, node)`, shards ascending, then the row. A worker shards rows above `HOT_SKU_HOLDS_PER_SECOND` and folds shards back when few units remain, so the last units stay first come, first served. Measured with 8 shards on one SKU: **1.98×** holds/s at the database, **1.33×** end to end on two laptop replicas (bound by Python CPU), 0 deadlocks.
+One row is one lock, so all buyers of a hot product queue behind it. A worker splits rows taking over `HOT_SKU_HOLDS_PER_SECOND` holds into N `stock_shards` (both CHECKs still prove no oversell) and folds them back when few units remain, so the last units stay first come, first served. A hold takes a shard nobody has locked (`SKIP LOCKED`), else waits on one; lock order is `(sku, node)`, shards ascending, then the row. With 8 shards on one SKU: **1.98×** holds/s at the database, **1.33×** end to end on two laptop replicas (Python-CPU-bound), 0 deadlocks.
 
 ## 8. Failure modes
 
@@ -85,7 +56,6 @@ One row is one lock, so all buyers of a hot product at one node queue behind it.
 | Two replicas race for the last unit | The conditional update lets exactly one win; the other gets 409 (tested: 40 racers, 1 unit) |
 | Abandoned cart | Expiry workers release it within ~1 s of `expires_at`, with no API call |
 | Checkout and expiry at the same moment | Both lock the reservation row; the first wins, the other sees the new status |
-| Payment declined, unknown or late | See §5: release; hold and reconcile; never guess; tombstone |
 | `kill -9` at any saga step | Another replica resumes once the lease expires (tested at every crash point) |
 | Retry or double click | Same key → same bytes; concurrent duplicates wait for the one answer |
 | Replica or Postgres restarts | nginx re-sends on connect errors; the API answers 503; clients retry with the same key |

@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 940 250" width="940" height="250" font-family="Segoe UI, Helvetica, Arial, sans-serif">
+  <style>
+    .box { fill: #ffffff; stroke: #262626; stroke-width: 1.4; }
+    .end { fill: #f4f4f4; stroke: #262626; stroke-width: 1.4; }
+    .wire { fill: none; stroke: #262626; stroke-width: 1.4; }
+    .st { font-family: Consolas, Menlo, monospace; font-size: 12.5px; font-weight: 700; fill: #1a1a1a; text-anchor: middle; }
+    .sub { font-size: 11.5px; fill: #555555; text-anchor: middle; }
+    .lab { font-size: 11.5px; fill: #1a1a1a; }
+    .accent { font-size: 11.5px; fill: #9a3412; font-weight: 600; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="10" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M0,0 L10,5 L0,10 z" fill="#262626"/>
+    </marker>
+  </defs>
+
+  <!-- states: white = in progress, grey = final -->
+  <rect class="box" x="20" y="98" width="220" height="52" rx="8"/>
+  <text class="st" x="130" y="120">PAYMENT_PENDING</text>
+  <text class="sub" x="130" y="138">15 s lease · provider key = order id</text>
+
+  <rect class="box" x="360" y="18" width="220" height="52" rx="8"/>
+  <text class="st" x="470" y="40">PAID</text>
+  <text class="sub" x="470" y="58">money taken, units still held</text>
+
+  <rect class="end" x="700" y="18" width="220" height="52" rx="8"/>
+  <text class="st" x="810" y="40">CONFIRMED</text>
+  <text class="sub" x="810" y="58">201 · shipments written</text>
+
+  <rect class="end" x="360" y="98" width="220" height="52" rx="8"/>
+  <text class="st" x="470" y="120">PAYMENT_DECLINED</text>
+  <text class="sub" x="470" y="138">402 · holds released</text>
+
+  <rect class="box" x="360" y="178" width="220" height="52" rx="8"/>
+  <text class="st" x="470" y="200">PAYMENT_UNKNOWN</text>
+  <text class="sub" x="470" y="218">202 · holds kept · never guess</text>
+
+  <rect class="end" x="700" y="178" width="220" height="52" rx="8"/>
+  <text class="st" x="810" y="200">PAYMENT_FAILED</text>
+  <text class="sub" x="810" y="218">holds released · late charge refused</text>
+
+  <!-- the charge forks three ways -->
+  <path class="wire" d="M240,124 H300"/>
+  <path class="wire" d="M300,124 V44 H360" marker-end="url(#arrow)"/>
+  <path class="wire" d="M300,124 H360" marker-end="url(#arrow)"/>
+  <path class="wire" d="M300,124 V204 H360" marker-end="url(#arrow)"/>
+  <text class="lab" x="306" y="38">approved</text>
+  <text class="lab" x="306" y="118">declined</text>
+  <text class="lab" x="292" y="166" text-anchor="end">timeout, or</text>
+  <text class="lab" x="292" y="180" text-anchor="end">owner died</text>
+
+  <path class="wire" d="M580,44 H700" marker-end="url(#arrow)"/>
+  <text class="lab" x="640" y="38" text-anchor="middle">allocate</text>
+
+  <!-- reconciling an unknown payment -->
+  <path class="wire" d="M580,192 H640 V60 H580" marker-end="url(#arrow)"/>
+  <text class="lab" x="648" y="120">lookup: charged</text>
+  <path class="wire" d="M470,178 V150" marker-end="url(#arrow)"/>
+  <text class="lab" x="478" y="168">lookup: declined</text>
+  <path class="wire" d="M580,214 H700" marker-end="url(#arrow)"/>
+  <text class="lab" x="640" y="232" text-anchor="middle">not found → void</text>
+
+  <text class="accent" x="20" y="44">recovery worker on every replica</text>
+  <text class="accent" x="20" y="60">resumes from the stored status</text>
+</svg>
