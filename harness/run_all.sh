@@ -20,8 +20,7 @@ step "stack up"
 docker compose up -d --build --wait
 
 step "seed data"
-uv run python -m harness.datagen
-curl -fsS -X POST http://localhost:8099/admin/reset >/dev/null
+uv run python -m harness.datagen   # also clears the mock provider
 
 step "load ($ORDERS orders, concurrency $CONCURRENCY) with chaos"
 uv run python -m harness.chaos --duration "$CHAOS_SECONDS" &
